@@ -51,7 +51,7 @@ import {
   createApiHandlers,
   verifyConnection,
 } from './api.js'
-import { AGENTS, probeAgent } from './agents.js'
+import { AGENTS, MAX_MODEL_HINT_CHARS, probeAgent } from './agents.js'
 import { createAgentHandlers } from './agent-api.js'
 import { readAgentSecrets } from './agent-keys.js'
 import { createJobStore } from './agent-jobs.js'
@@ -330,6 +330,10 @@ export async function apply(ctx, config = {}) {
             detail: `探测异常：${error?.message ?? error}`,
             actions: [],
             models: null,
+            modelCount: 0,
+            modelIds: [],
+            modelsState: 'error',
+            modelsHint: String(error?.message ?? error).slice(0, MAX_MODEL_HINT_CHARS),
             docs: spec.docs ?? '',
             error: String(error?.message ?? error),
           }

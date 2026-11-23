@@ -231,6 +231,14 @@ window.__ModuleLoader__.load({ id: 'dsh-acpx-bridge', factory: require => {
     notInstalled: '未安装',
     agentDocs: '文档',
     agentModelsCount: '模型数',
+    agentModelsMore: '展开更多',
+    agentModelsLess: '收起模型',
+    agentModelsCopy: '点击复制模型 id',
+    agentModelsCopied: '已复制',
+    agentModelsNotLoggedIn: '登录后显示模型列表',
+    agentModelsEmpty: '暂无可用模型',
+    agentModelsError: '读取模型列表失败',
+    agentModelsTruncated: '已截断',
     loginStarting: '启动中…',
     loginWaiting: '等待回调/确认…',
     loginEnded: '已结束',
@@ -399,6 +407,14 @@ window.__ModuleLoader__.load({ id: 'dsh-acpx-bridge', factory: require => {
     notInstalled: 'not installed',
     agentDocs: 'Docs',
     agentModelsCount: 'models',
+    agentModelsMore: 'Show all',
+    agentModelsLess: 'Hide models',
+    agentModelsCopy: 'Click to copy the model id',
+    agentModelsCopied: 'Copied',
+    agentModelsNotLoggedIn: 'Models appear after sign-in',
+    agentModelsEmpty: 'No models available',
+    agentModelsError: 'Could not read the model list',
+    agentModelsTruncated: 'truncated',
     loginStarting: 'Starting…',
     loginWaiting: 'Waiting for confirmation…',
     loginEnded: 'Finished',
@@ -493,6 +509,22 @@ window.__ModuleLoader__.load({ id: 'dsh-acpx-bridge', factory: require => {
       font: 'inherit', fontWeight: 500, textAlign: 'left', cursor: 'pointer',
     },
     agentBody: { padding: '2px 10px 8px', display: 'flex', flexDirection: 'column', gap: 2 },
+    // Model-id chips under one platform row (wrap, collapsible, click to copy).
+    modelList: {
+      display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap',
+      padding: '0 10px 8px 30px',
+    },
+    modelChip: {
+      font: 'inherit', fontFamily: T.mono, fontSize: 11.5, lineHeight: 1.5,
+      color: T.fg2, background: T.bg1, border: `1px solid ${T.border}`,
+      borderRadius: 4, padding: '0 6px', cursor: 'pointer', maxWidth: '100%',
+      overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
+    },
+    modelChipMore: {
+      font: 'inherit', fontSize: 11.5, lineHeight: 1.5, color: T.fg3,
+      background: 'transparent', border: `1px dashed ${T.border3}`,
+      borderRadius: 4, padding: '0 6px', cursor: 'pointer',
+    },
     modelRow: { display: 'flex', alignItems: 'center', gap: 10, padding: '4px 0' },
     modelName: { flex: '0 0 auto', fontSize: 12.5, color: T.fg },
     modelId: { flex: '1 1 auto', minWidth: 0, fontFamily: T.mono, fontSize: 11.5, color: T.fg3, wordBreak: 'break-all' },
@@ -1774,7 +1806,7 @@ window.__ModuleLoader__.load({ id: 'dsh-acpx-bridge', factory: require => {
         agent.installed === false ? h(P.Tag, { tone: 'danger' }, t('notInstalled')) : null,
         h(P.Tag, { tone: 'neutral' }, methodLabel(t, agent.method)),
         typeof agent.models === 'number'
-          ? h('span', { style: S.muted }, `${t('agentModelsCount')} ${agent.models}`)
+          ? h('span', { style: S.muted }, `${t('agentModelsCount')} ${agent.modelCount ?? agent.models}`)
           : null,
         h('span', { style: { flex: '1 1 auto' } }),
         h('span', { style: S.hint }, stateLabel(t, agent.state)),
@@ -1818,6 +1850,7 @@ window.__ModuleLoader__.load({ id: 'dsh-acpx-bridge', factory: require => {
             : null,
         ),
       ),
+      h(AgentModelList, { t, agent }),
       shown
         ? h('div', {
           style: { padding: '0 10px 8px 30px', color: T.fg3, fontSize: 12, wordBreak: 'break-word' },
@@ -1854,6 +1887,81 @@ window.__ModuleLoader__.load({ id: 'dsh-acpx-bridge', factory: require => {
         })
         : null,
       formOpen ? h(KeyForm, { t, agent, store, onDone: onCloseForm }) : null,
+    )
+  }
+
+  // -------------------------------------------------------------------------
+  // Model-id chips for one platform row
+  // -------------------------------------------------------------------------
+
+  /** How many model ids a collapsed row shows before the "+N" toggle. */
+  const MODEL_CHIP_LIMIT = 6
+
+  /**
+   * The platform's REAL model ids as clickable chips (click = copy the id).
+   *
+   * The server probes each platform's own model source (see src/agents.js) and
+   * sends `modelIds` / `modelCount` / `modelsState`; this component only renders
+   * them, collapses long lists, and states why a list is empty. `modelsState`
+   * `unavailable` renders nothing (an unsupported/uninstalled platform has
+   * nothing to say about models).
+   */
+  function AgentModelList({ t, agent }) {
+    const ids = Array.isArray(agent.modelIds) ? agent.modelIds.filter(id => typeof id === 'string' && id) : []
+    const notedCount = typeof agent.modelCount === 'number' ? agent.modelCount : ids.length
+    const listed = Math.max(notedCount, ids.length)
+    const state = typeof agent.modelsState === 'string' ? agent.modelsState : ''
+    const hint = typeof agent.modelsHint === 'string' ? agent.modelsHint : ''
+    const [expanded, setExpanded] = React.useState(false)
+    const [copiedId, setCopiedId] = React.useState('')
+    React.useEffect(() => {
+      if (!copiedId) return undefined
+      const timer = setTimeout(() => setCopiedId(''), 1200)
+      return () => clearTimeout(timer)
+    }, [copiedId])
+
+    if (ids.length === 0) {
+      const hintKey = state === 'error'
+        ? 'agentModelsError'
+        : state === 'not-logged-in'
+          ? 'agentModelsNotLoggedIn'
+          : state === 'empty' ? 'agentModelsEmpty' : ''
+      if (!hintKey) return null
+      return h('div', { style: S.modelList },
+        h('span', { style: S.hint }, t(hintKey)),
+        hint ? h('span', { style: Object.assign({}, S.hint, { opacity: 0.8 }), title: hint }, `· ${hint.length > 80 ? `${hint.slice(0, 80)}…` : hint}`) : null,
+      )
+    }
+
+    const hidden = Math.max(0, ids.length - MODEL_CHIP_LIMIT)
+    const shown = expanded ? ids : ids.slice(0, MODEL_CHIP_LIMIT)
+    async function copy(id) {
+      const ok = await P.writeClipboard(id)
+      if (ok) setCopiedId(id)
+    }
+    // The count itself lives in the row head (`模型数 N`); the chips are the ids.
+    return h('div', { style: S.modelList },
+      agent.modelsTruncated === true
+        ? h('span', { style: S.hint }, `(${t('agentModelsTruncated')} ${listed})`)
+        : null,
+      shown.map(id => h('button', {
+        key: id,
+        type: 'button',
+        style: S.modelChip,
+        title: `${t('agentModelsCopy')} ${id}`,
+        onClick: () => copy(id),
+      }, id)),
+      hidden > 0
+        ? h('button', {
+          type: 'button',
+          style: S.modelChipMore,
+          onClick: () => setExpanded(value => !value),
+        }, expanded ? t('agentModelsLess') : `${t('agentModelsMore')} +${hidden}`)
+        : null,
+      copiedId
+        ? h('span', { style: S.hint }, `${t('agentModelsCopied')} ${copiedId}`)
+        : null,
+      hint ? h('span', { style: Object.assign({}, S.hint, { opacity: 0.75 }), title: hint }, `· ${hint.length > 80 ? `${hint.slice(0, 80)}…` : hint}`) : null,
     )
   }
 

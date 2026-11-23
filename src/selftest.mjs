@@ -22,12 +22,17 @@ import {
 import {
   AGENTS,
   AGENT_IDS,
+  MAX_MODEL_ID_CHARS,
+  MAX_MODEL_IDS_PER_ROW,
+  acpxArgvModel,
   buildQwenArgv,
   classifyProbeOutput,
   extractAuthLinks,
   getAgent,
   maskKey,
+  parseCodebuddyModels,
   parseModelCount,
+  parseModelIds,
   parseVersion,
   probeAgent,
   redactKey,
@@ -51,6 +56,7 @@ import {
 } from './agent-jobs.js'
 import {
   acpxConfigFile,
+  buildTestArgv,
   opencodeAuthFile,
   readAgentSecrets,
   removeQwenKey,
@@ -960,8 +966,54 @@ assert.equal(parseModelCount('{"models":{"a":{"x":1},"b":{}}}', 'json-models'), 
 assert.equal(parseModelCount('totally not json', 'json-models'), null)
 assert.equal(parseModelCount('a\nb\n\n', 'lines'), 2)
 
+// model-id parsing: the four real sources this page reads
+// opencode: one id per line, banner lines (with spaces) dropped, dupes removed
+assert.deepEqual(
+  parseModelIds('opencode/beam-free\nopencode/big-pickle\n\nopencode/beam-free\nSomething went wrong, ignoring\n', 'lines'),
+  ['opencode/beam-free', 'opencode/big-pickle'],
+)
+assert.deepEqual(parseModelIds('', 'lines'), [])
+// kimi: ids are the keys of the `models` object
+assert.deepEqual(
+  parseModelIds('{"providers":{"managed:kimi-code":{}},"models":{"kimi-code/kimi-for-coding":{},"kimi-code/k3":{}}}', 'json-models'),
+  ['kimi-code/kimi-for-coding', 'kimi-code/k3'],
+)
+assert.deepEqual(parseModelIds('{"providers":{}}', 'json-models'), [])
+assert.deepEqual(parseModelIds('not json at all', 'json-models'), [])
+// trae: a bare array, of strings or of model objects (id / model / name)
+assert.deepEqual(parseModelIds('[]', 'json-array'), [])
+assert.deepEqual(
+  parseModelIds('[{"id":"trae-fast"},{"model":"trae-pro"},{"name":"trae-mini"},{"nope":1}]', 'json-array'),
+  ['trae-fast', 'trae-pro', 'trae-mini'],
+)
+assert.deepEqual(parseModelIds('["trae-a","trae-a","trae-b"]', 'json-array'), ['trae-a', 'trae-b'])
+// caps: at most MAX_MODEL_IDS_PER_ROW ids, each at most MAX_MODEL_ID_CHARS
+assert.equal(parseModelIds(Array.from({ length: 100 }, (_, index) => `m${index}`).join('\n'), 'lines').length, MAX_MODEL_IDS_PER_ROW)
+assert.deepEqual(parseModelIds(`${'x'.repeat(MAX_MODEL_ID_CHARS + 1)}\nshort`, 'lines'), ['short'])
+// qwen / deepseek-harness: the `--model` value of the acpx argv
+const acpxDoc = {
+  agents: {
+    qwen: { argv: ['qwen', '--acp', '--openai-api-key', 'SECRET9999', '--model', 'gs/deepseek-flash-deepseek.com'] },
+    'deepseek-harness': { argv: ['dsh', '--profile', 'acp', '--model=other-model'] },
+    opencode: { argv: ['opencode', 'acp'] },
+  },
+}
+assert.equal(acpxArgvModel(acpxDoc, 'qwen'), 'gs/deepseek-flash-deepseek.com')
+assert.equal(acpxArgvModel(acpxDoc, 'deepseek-harness'), 'other-model')
+assert.equal(acpxArgvModel(acpxDoc, 'opencode'), '')
+assert.equal(acpxArgvModel(acpxDoc, 'missing'), '')
+assert.equal(acpxArgvModel(null, 'qwen'), '')
+// codebuddy: ids out of the cached account payload, [] for the other cache entries
+assert.deepEqual(
+  parseCodebuddyModels('[{"userId":"u","data":{"models":[{"id":"deepseek-v4-pro","name":"DeepSeek-V4-Pro"},{"id":"glm-5.3","name":"GLM-5.3"}]}}]'),
+  ['deepseek-v4-pro', 'glm-5.3'],
+)
+assert.deepEqual(parseCodebuddyModels('"internal"'), [])
+assert.deepEqual(parseCodebuddyModels('[{"data":{"models":[]}}]'), [])
+
 // probeAgent classification, driven by an injected run (no subprocess at all)
 const okRun = (stdout, stderr = '') => ({ code: 0, signal: null, stdout, stderr, timedOut: false, notFound: false, error: '' })
+const noCache = { readDir: async () => [], readText: async () => null }
 {
   const kimi = getAgent('kimi')
   const authorized = await probeAgent(kimi, {
@@ -970,12 +1022,16 @@ const okRun = (stdout, stderr = '') => ({ code: 0, signal: null, stdout, stderr,
       if (argv[1] === 'provider') return okRun('{"models":{"m1":{},"m2":{},"m3":{}}}')
       return okRun('', 'Logged in to managed:kimi-code.\n')
     },
+    ...noCache,
   })
   assert.equal(authorized.installed, true)
   assert.equal(authorized.version, '2.7.2')
   assert.equal(authorized.state, 'authorized')
   assert.equal(authorized.method, 'device-code')
   assert.equal(authorized.models, 3)
+  assert.equal(authorized.modelCount, 3)
+  assert.deepEqual(authorized.modelIds, ['m1', 'm2', 'm3'])
+  assert.equal(authorized.modelsState, 'ok')
   assert.ok(authorized.actions.includes('login'))
   assert.ok(authorized.actions.includes('test'))
   assert.equal(authorized.actions.includes('logout'), false) // kimi has no logout
@@ -984,34 +1040,88 @@ const okRun = (stdout, stderr = '') => ({ code: 0, signal: null, stdout, stderr,
     run: async argv => (argv[1] === '--version'
       ? okRun('2.7.2\n')
       : { code: null, signal: 'SIGTERM', stdout: 'Visit https://auth.kimi.test/device and enter ABCD-1234\n', stderr: '', timedOut: true, notFound: false, error: 'timed out' }),
+    ...noCache,
   })
   assert.equal(pending.state, 'unauthorized')
   assert.ok(pending.detail.includes('https://auth.kimi.test/device'))
-  assert.equal(pending.models, null) // no paid/models probe while unauthorized
+  // the model probe did run (decoupled from the verdict) and degraded cleanly
+  assert.equal(pending.models, null)
+  assert.deepEqual(pending.modelIds, [])
+  assert.equal(pending.modelsState, 'error')
 }
 {
   const trae = getAgent('trae')
+  // logged out: `traecli models --json` answers [], never a fabricated id
   const unauthorized = await probeAgent(trae, {
-    run: async argv => (argv[1] === '--version' ? okRun('traecli 0.216.0\n') : okRun('', '\u001b[0mNot logged in\n')),
+    run: async argv => {
+      if (argv[1] === '--version') return okRun('traecli 0.216.0\n')
+      if (argv[1] === 'models') return okRun('[]')
+      return okRun('', '\u001b[0mNot logged in\n')
+    },
+    ...noCache,
   })
   assert.equal(unauthorized.state, 'unauthorized')
   assert.equal(unauthorized.version, '0.216.0')
   assert.deepEqual(unauthorized.actions, ['login', 'logout', 'paste-callback', 'test'])
+  assert.deepEqual(unauthorized.modelIds, [])
+  assert.equal(unauthorized.modelsState, 'not-logged-in')
+  assert.equal(unauthorized.models, null)
+  // logged in: the array's id / model / name fields all resolve
+  const loggedIn = await probeAgent(trae, {
+    run: async argv => {
+      if (argv[1] === '--version') return okRun('traecli 0.216.0\n')
+      if (argv[1] === 'models') return okRun('[{"id":"trae-fast"},{"model":"trae-pro"}]')
+      return okRun('Logged in as a@b.test\n')
+    },
+    ...noCache,
+  })
+  assert.equal(loggedIn.state, 'authorized')
+  assert.deepEqual(loggedIn.modelIds, ['trae-fast', 'trae-pro'])
+  assert.equal(loggedIn.modelCount, 2)
   // classifyProbeOutput must not read "Not logged in" as "logged in"
   assert.equal(classifyProbeOutput(trae, 'Not logged in').state, 'unauthorized')
   assert.equal(classifyProbeOutput(trae, 'Logged in as a@b.test').state, 'authorized')
 }
 {
   const opencode = getAgent('opencode')
+  // THE regression this fix is about: 0 credentials, yet the built-in free
+  // models are listed — the model probe is not gated on the auth verdict.
   const zero = await probeAgent(opencode, {
-    run: async argv => (argv[1] === '--version' ? okRun('1.19.5\n') : okRun('\u001b[90m└  0 credentials\u001b[0m\n')),
+    run: async argv => {
+      if (argv[1] === '--version') return okRun('1.19.5\n')
+      if (argv[1] === 'models') return okRun('opencode/beam-free\nopencode/deepseek-v4.1-flash-free\n')
+      return okRun('\u001b[90m└  0 credentials\u001b[0m\n')
+    },
+    ...noCache,
   })
   assert.equal(zero.state, 'unauthorized')
+  assert.deepEqual(zero.modelIds, ['opencode/beam-free', 'opencode/deepseek-v4.1-flash-free'])
+  assert.equal(zero.modelCount, 2)
+  assert.equal(zero.models, 2)
+
   const some = await probeAgent(opencode, {
-    run: async argv => (argv[1] === '--version' ? okRun('1.19.5\n') : okRun('Credentials ~/.local/share/opencode/auth.json\nopenai api\n2 credentials\n')),
+    run: async argv => {
+      if (argv[1] === '--version') return okRun('1.19.5\n')
+      if (argv[1] === 'models') return okRun('opencode/beam-free\n')
+      return okRun('Credentials ~/.local/share/opencode/auth.json\nopenai api\n2 credentials\n')
+    },
+    ...noCache,
   })
   assert.equal(some.state, 'authorized')
   assert.deepEqual(some.actions, ['set-key', 'remove-key', 'logout', 'test'])
+
+  // `opencode models` timing out / failing degrades to an empty list + a reason
+  const failed = await probeAgent(opencode, {
+    run: async argv => {
+      if (argv[1] === '--version') return okRun('1.19.5\n')
+      if (argv[1] === 'models') return { code: 1, signal: null, stdout: '', stderr: 'boom: cannot list models', timedOut: false, notFound: false, error: '' }
+      return okRun('2 credentials\n')
+    },
+    ...noCache,
+  })
+  assert.deepEqual(failed.modelIds, [])
+  assert.equal(failed.modelsState, 'error')
+  assert.ok(failed.modelsHint.includes('boom'))
 }
 {
   // a missing binary is unavailable + no actions (never throws)
@@ -1025,16 +1135,56 @@ const okRun = (stdout, stderr = '') => ({ code: 0, signal: null, stdout, stderr,
 }
 {
   // static verdicts: codebuddy unknown, dsh no-auth, antigravity unavailable
-  const codebuddy = await probeAgent(getAgent('codebuddy'), { run: async () => okRun('2.185.0\n') })
+  // codebuddy has no `models` subcommand, so the list comes from its on-disk cache
+  const codebuddy = await probeAgent(getAgent('codebuddy'), {
+    run: async () => okRun('2.185.0\n'),
+    readDir: async () => ['entry_a.info', 'entry_b.info', 'other.txt'],
+    readText: async file => (String(file).endsWith('entry_b.info')
+      ? '[{"data":{"models":[{"id":"glm-5.3","name":"GLM-5.3"},{"id":"deepseek-v4-pro"}]}}]'
+      : '"internal"'),
+  })
   assert.equal(codebuddy.state, 'unknown')
   assert.deepEqual(codebuddy.actions, ['copy-login', 'test'])
-  const dsh = await probeAgent(getAgent('deepseek-harness'), { run: async () => okRun('0.2.0-rc.2\n') })
+  assert.deepEqual(codebuddy.modelIds, ['glm-5.3', 'deepseek-v4-pro'])
+  assert.equal(codebuddy.modelCount, 2)
+  assert.ok(codebuddy.modelsHint.includes('本地缓存'))
+  // nothing readable on disk → an explicit "sign in" hint, not a fake list
+  const codebuddyCold = await probeAgent(getAgent('codebuddy'), {
+    run: async () => okRun('2.185.0\n'),
+    readDir: async () => {
+      const error = new Error('ENOENT')
+      error.code = 'ENOENT'
+      throw error
+    },
+    readText: async () => null,
+  })
+  assert.deepEqual(codebuddyCold.modelIds, [])
+  assert.equal(codebuddyCold.modelsState, 'not-logged-in')
+
+  // deepseek-harness: `--model` of agents['deepseek-harness'].argv in the acpx config
+  const dsh = await probeAgent(getAgent('deepseek-harness'), {
+    run: async () => okRun('0.2.0-rc.2\n'),
+    readText: async () => JSON.stringify({ agents: { 'deepseek-harness': { argv: ['dsh', '--profile', 'acp', '--model', 'acp/default'] } } }),
+  })
   assert.equal(dsh.state, 'no-auth')
   assert.deepEqual(dsh.actions, ['test'])
+  assert.deepEqual(dsh.modelIds, ['acp/default'])
+  // no `--model` in the argv → acpx's own default, stated as such
+  const dshDefault = await probeAgent(getAgent('deepseek-harness'), {
+    run: async () => okRun('0.2.0-rc.2\n'),
+    readText: async () => JSON.stringify({ agents: { 'deepseek-harness': { argv: ['dsh', '--profile', 'acp'] } } }),
+  })
+  assert.deepEqual(dshDefault.modelIds, [])
+  assert.equal(dshDefault.modelsState, 'empty')
+  assert.ok(dshDefault.modelsHint.includes('acpx 默认模型'))
+
   const agy = await probeAgent(getAgent('antigravity'), { run: async () => okRun('') })
   assert.equal(agy.state, 'unavailable')
   assert.ok(agy.detail.includes('avx enabled'))
   assert.deepEqual(agy.actions, [])
+  // antigravity has no model source at all: no chips, no hint
+  assert.deepEqual(agy.modelIds, [])
+  assert.equal(agy.modelsState, 'unavailable')
 }
 {
   // qwen: the verdict comes from the acpx argv, and the key is masked
@@ -1047,6 +1197,9 @@ const okRun = (stdout, stderr = '') => ({ code: 0, signal: null, stdout, stderr,
   })
   assert.equal(before.state, 'unauthorized')
   assert.ok(before.detail.includes('不存在'))
+  // `qwen models` does not exist: no acpx config → no model to show
+  assert.deepEqual(before.modelIds, [])
+  assert.equal(before.modelsState, 'empty')
   await writeFile(file, JSON.stringify({
     agents: { qwen: { argv: ['qwen', '--acp', '--auth-type', 'openai', '--openai-api-key', 'SECRET9999'] } },
   }))
@@ -1057,11 +1210,26 @@ const okRun = (stdout, stderr = '') => ({ code: 0, signal: null, stdout, stderr,
   assert.equal(withKey.state, 'authorized')
   assert.equal(withKey.detail.includes('SECRET9999'), false)
   assert.ok(withKey.detail.includes('****9999'))
+  // no --model in the argv → nothing to claim
+  assert.deepEqual(withKey.modelIds, [])
+  // a configured --model is the platform's model list for qwen
+  const withModel = await probeAgent(qwen, {
+    run: async () => okRun('0.28.3\n'),
+    readText: async () => JSON.stringify({
+      agents: { qwen: { argv: ['qwen', '--acp', '--openai-api-key', 'SECRET9999', '--model', 'gs/deepseek-flash-deepseek.com'] } },
+    }),
+  })
+  assert.equal(withModel.state, 'authorized')
+  assert.deepEqual(withModel.modelIds, ['gs/deepseek-flash-deepseek.com'])
+  assert.equal(withModel.modelCount, 1)
+  assert.equal(withModel.detail.includes('SECRET9999'), false) // the key never reaches the page
+  assert.equal(JSON.stringify(withModel).includes('SECRET9999'), false)
   const broken = await probeAgent(qwen, {
     run: async () => okRun('0.28.3\n'),
     readText: async () => '{not json',
   })
   assert.equal(broken.state, 'unauthorized')
+  assert.equal(broken.modelsState, 'error')
 }
 
 // qwen argv helpers
@@ -1078,7 +1246,7 @@ assert.deepEqual(
 assert.deepEqual(stripQwenSecretArgs(['qwen', '--acp', '--openai-api-key=k', '--model=m']), ['qwen', '--acp'])
 assert.deepEqual(stripQwenSecretArgs(['qwen', '--acp']), ['qwen', '--acp'])
 
-// the /agents payload clamp keeps every row and only trims details
+// the /agents payload clamp keeps every row and only trims details / model ids
 {
   const agents = Array.from({ length: 40 }, (_, index) => ({
     id: `a${index}`,
@@ -1092,6 +1260,66 @@ assert.deepEqual(stripQwenSecretArgs(['qwen', '--acp']), ['qwen', '--acp'])
   assert.ok(Buffer.byteLength(JSON.stringify(clamped), 'utf8') <= MAX_AGENTS_PAYLOAD_CHARS)
   const shortDetail = clampAgentsPayload({ ok: true, agents: [{ id: 'a', detail: 'y'.repeat(3_000) }] })
   assert.ok(shortDetail.agents[0].detail.length < 3_000)
+
+  // a model list is capped per row (count + id length), flagged when cut
+  const overLong = Array.from({ length: MAX_MODEL_IDS_PER_ROW + 25 }, (_, index) => `m${index}`)
+  const modelRow = clampAgentsPayload({
+    ok: true,
+    agents: [{ id: 'a', detail: '', modelIds: overLong, modelCount: overLong.length, modelsState: 'ok', modelsHint: 'h' }],
+  }).agents[0]
+  assert.equal(modelRow.modelIds.length, MAX_MODEL_IDS_PER_ROW)
+  assert.equal(modelRow.modelCount, overLong.length) // the true count survives
+  assert.equal(modelRow.modelsTruncated, true)
+  assert.equal(modelRow.modelIds[0], 'm0')
+
+  const longId = clampAgentsPayload({
+    ok: true,
+    agents: [{ id: 'a', modelIds: [`${'z'.repeat(MAX_MODEL_ID_CHARS)}EXTRA`], modelCount: 1 }],
+  }).agents[0]
+  assert.equal(longId.modelIds[0].length, MAX_MODEL_ID_CHARS + 1) // …marker
+  assert.ok(longId.modelIds[0].endsWith('…'))
+
+  // a payload that only blows up because of model ids still fits the cap
+  const bloated = Array.from({ length: 40 }, (_, index) => ({
+    id: `a${index}`,
+    detail: '',
+    modelIds: Array.from({ length: MAX_MODEL_IDS_PER_ROW }, (_, id) => `agent-${index}/model-${id}-${'p'.repeat(40)}`),
+    modelCount: MAX_MODEL_IDS_PER_ROW,
+    modelsHint: '',
+  }))
+  const squeezed = clampAgentsPayload({ ok: true, agents: bloated })
+  assert.equal(squeezed.agents.length, 40)
+  assert.ok(Buffer.byteLength(JSON.stringify(squeezed), 'utf8') <= MAX_AGENTS_PAYLOAD_CHARS)
+  assert.ok(squeezed.agents.some(row => row.modelsTruncated === true))
+  // duplicates are dropped, empty strings ignored
+  const deduped = clampAgentsPayload({
+    ok: true,
+    agents: [{ id: 'a', modelIds: ['m', 'm', '', null, 5], modelCount: 0 }],
+  }).agents[0]
+  assert.deepEqual(deduped.modelIds, ['m'])
+  assert.equal(deduped.modelCount, 1)
+}
+
+// testAgent argv: global acpx options come BEFORE the agent subcommand, or acpx
+// answers `error: unknown option '--format'` (the reported OpenCode failure).
+{
+  const argv = buildTestArgv(getAgent('opencode'))
+  assert.deepEqual(argv, ['acpx', '--format', 'quiet', '--approve-reads', 'opencode', 'exec', 'ping'])
+  const agentAt = argv.indexOf('opencode')
+  assert.ok(argv.indexOf('--format') < agentAt)
+  assert.ok(argv.indexOf('--approve-reads') < agentAt)
+  assert.equal(argv[agentAt + 1], 'exec')
+  assert.equal(argv[agentAt + 2], 'ping')
+  assert.deepEqual(buildTestArgv(getAgent('kimi'), { bin: '/opt/acpx' }), ['/opt/acpx', '--format', 'quiet', '--approve-reads', 'kimi', 'exec', 'ping'])
+
+  // and testAgent really runs that argv (argv[0] is the binary, spec.id rides in argv)
+  const seen = []
+  await testAgent(getAgent('opencode'), {
+    run: async argvSeen => { seen.push(argvSeen); return okRun('pong') },
+    now: () => 0,
+    bin: 'acpx',
+  })
+  assert.deepEqual(seen[0], ['acpx', '--format', 'quiet', '--approve-reads', 'opencode', 'exec', 'ping'])
 }
 
 // ---------------------------------------------------------------------------

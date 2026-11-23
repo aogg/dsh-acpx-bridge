@@ -437,8 +437,25 @@ function clipOutput(text) {
 }
 
 /**
- * One REAL `acpx <agent> exec "ping"` call. Costs money; the page must confirm
- * before it calls this.
+ * argv of one real test call.
+ *
+ * acpx's global options (`--format`, `--approve-reads`) MUST come **before** the
+ * agent subcommand: `acpx opencode exec ping --format quiet` is rejected with
+ * `error: unknown option '--format'` (commander parses the agent subcommand's
+ * own options after the subcommand). `--approve-reads` keeps the run from
+ * stopping on an approval prompt: the page has no terminal to answer one.
+ *
+ * @param spec - agent spec (only `id` is used).
+ * @param options.bin - acpx executable (`ACPX_BIN`).
+ * @returns the argv array.
+ */
+export function buildTestArgv(spec, { bin = process.env.ACPX_BIN || 'acpx' } = {}) {
+  return [bin, '--format', 'quiet', '--approve-reads', spec.id, 'exec', 'ping']
+}
+
+/**
+ * One REAL `acpx --format quiet --approve-reads <agent> exec "ping"` call.
+ * Costs money; the page must confirm before it calls this.
  * @returns `{ ok, exitCode, durationMs, stdout, stderr, diagnostic }`.
  */
 export async function testAgent(spec, {
@@ -448,7 +465,7 @@ export async function testAgent(spec, {
   secrets = [],
   timeoutMs = TEST_TIMEOUT_MS,
 } = {}) {
-  const argv = [bin, spec.id, 'exec', 'ping', '--format', 'quiet']
+  const argv = buildTestArgv(spec, { bin })
   const startedAt = now()
   const answer = await run(argv, { timeoutMs, maxBuffer: 1024 * 1024 })
   const durationMs = Math.max(0, now() - startedAt)

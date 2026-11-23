@@ -38,7 +38,7 @@ import {
   jsonResponse,
   readRequestJson,
 } from './api.js'
-import { getAgent } from './agents.js'
+import { getAgent, MAX_MODEL_HINT_CHARS, MAX_MODEL_ID_CHARS, MAX_MODEL_IDS_PER_ROW } from './agents.js'
 import { createJobStream } from './agent-jobs.js'
 import {
   TEST_COOLDOWN_MS,
@@ -91,31 +91,67 @@ const SSE_HEADERS = Object.freeze({
 })
 
 /**
- * Clamp a `/agents` payload: every `detail` is capped, the whole body is capped
- * by dropping the longest details first (never by dropping the agent rows).
+ * Clamp a `/agents` payload: every `detail` and `modelsHint` is capped, the
+ * model-id list of a row is capped (count, id length, duplicates), and the whole
+ * body is capped by dropping the longest details first, then by halving the
+ * longest model-id list (never by dropping the agent rows). A row whose list was
+ * cut carries `modelsTruncated: true`, so the page can say so instead of lying.
  * @param payload - `{ ok, agents }`.
  * @returns a payload whose JSON is at most {@link MAX_AGENTS_PAYLOAD_CHARS}.
  */
 export function clampAgentsPayload(payload) {
   const agents = (payload?.agents ?? []).map(agent => {
     const detail = typeof agent?.detail === 'string' ? agent.detail : ''
+    const rawIds = Array.isArray(agent?.modelIds) ? agent.modelIds : []
+    const ids = []
+    for (const entry of rawIds) {
+      const id = typeof entry === 'string' ? entry.trim() : ''
+      if (!id || ids.includes(id)) continue
+      ids.push(id.length > MAX_MODEL_ID_CHARS ? `${id.slice(0, MAX_MODEL_ID_CHARS)}…` : id)
+      if (ids.length >= MAX_MODEL_IDS_PER_ROW) break
+    }
+    const hint = typeof agent?.modelsHint === 'string' ? agent.modelsHint : ''
+    const declaredCount = typeof agent?.modelCount === 'number' ? agent.modelCount : 0
+    const listedCount = Math.max(declaredCount, ids.length)
     return {
       ...agent,
       detail: detail.length > MAX_AGENT_DETAIL_CHARS ? `${detail.slice(0, MAX_AGENT_DETAIL_CHARS)}…` : detail,
+      modelsHint: hint.length > MAX_MODEL_HINT_CHARS ? `${hint.slice(0, MAX_MODEL_HINT_CHARS)}…` : hint,
+      modelIds: ids,
+      modelCount: listedCount,
+      modelsTruncated: agent?.modelsTruncated === true || ids.length < rawIds.length,
     }
   })
   const body = { ok: payload?.ok !== false, agents }
   if (typeof payload?.probedAt === 'number') body.probedAt = payload.probedAt
-  let size = Buffer.byteLength(JSON.stringify(body), 'utf8')
+  const measure = () => Buffer.byteLength(JSON.stringify(body), 'utf8')
+  let size = measure()
   while (size > MAX_AGENTS_PAYLOAD_CHARS) {
+    // 1. The longest remaining detail first.
     let longest = -1
     for (let index = 0; index < body.agents.length; index += 1) {
       const detail = body.agents[index].detail ?? ''
       if (detail && (longest < 0 || detail.length > body.agents[longest].detail.length)) longest = index
     }
-    if (longest < 0) break
-    body.agents[longest] = { ...body.agents[longest], detail: '' }
-    size = Buffer.byteLength(JSON.stringify(body), 'utf8')
+    if (longest >= 0) {
+      body.agents[longest] = { ...body.agents[longest], detail: '' }
+      size = measure()
+      continue
+    }
+    // 2. Then the longest model-id list (halve it, keep at least one id).
+    let widest = -1
+    for (let index = 0; index < body.agents.length; index += 1) {
+      const ids = body.agents[index].modelIds ?? []
+      if (ids.length > 1 && (widest < 0 || ids.length > body.agents[widest].modelIds.length)) widest = index
+    }
+    if (widest < 0) break
+    const row = body.agents[widest]
+    body.agents[widest] = {
+      ...row,
+      modelIds: row.modelIds.slice(0, Math.max(1, Math.floor(row.modelIds.length / 2))),
+      modelsTruncated: true,
+    }
+    size = measure()
   }
   return body
 }
