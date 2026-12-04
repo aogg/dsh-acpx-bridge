@@ -39,6 +39,7 @@ import {
   readRequestJson,
 } from './api.js'
 import { getAgent, MAX_MODEL_HINT_CHARS, MAX_MODEL_ID_CHARS, MAX_MODEL_IDS_PER_ROW } from './agents.js'
+import { getPlatform } from './platforms.js'
 import { createJobStream } from './agent-jobs.js'
 import {
   TEST_COOLDOWN_MS,
@@ -167,6 +168,8 @@ export function clampAgentsPayload(payload) {
  * @param options.keyIo - filesystem seam for the key writers (tests).
  * @param options.run - command runner seam (tests).
  * @param options.secretsFor - async (spec) => string[] for output redaction.
+ * @param options.platformEnvFor - async (agentId) => `{ env, secrets }`; the
+ *   page-configured platform environment injected into a real test call.
  */
 export function createAgentHandlers({
   agentsStatus,
@@ -177,6 +180,7 @@ export function createAgentHandlers({
   keyIo = undefined,
   run = undefined,
   secretsFor = null,
+  platformEnvFor = null,
 } = {}) {
   /** agentId → last accepted test timestamp. @type {Map<string, number>} */
   const lastTestAt = new Map()
@@ -200,13 +204,26 @@ export function createAgentHandlers({
     return parsed
   }
 
-  /** Resolve `{ agent }` (or the legacy `{ id }`) to a spec, or a 404 Response. */
+  /**
+   * Resolve `{ agent }` (or the legacy `{ id }`) to a spec, or a 404 Response.
+   *
+   * The seven probed platforms keep their full spec. Every other registry
+   * platform gets a minimal spec so `/agents/test` works for all 31 acpx
+   * profiles; the login/key/logout routes then answer "not supported" for it
+   * (its `auth` / `keyStore` are absent), which is the correct behaviour.
+   */
   function specOf(payload) {
-    const spec = getAgent(payload?.agent ?? payload?.id)
-    if (spec === undefined) {
-      return { spec: null, response: errorResponse(404, 'unknown-agent', `未知的平台：${String(payload?.agent ?? payload?.id ?? '')}`) }
+    const id = payload?.agent ?? payload?.id
+    const spec = getAgent(id)
+    if (spec !== undefined) return { spec, response: null }
+    const platform = getPlatform(id)
+    if (platform !== undefined) {
+      return { spec: { id: platform.id, name: platform.name }, response: null }
     }
-    return { spec, response: null }
+    return {
+      spec: null,
+      response: errorResponse(404, 'unknown-agent', `未知的平台：${String(id ?? '')}`),
+    }
   }
 
   /** Fetch one job that must belong to this agent. */
@@ -451,11 +468,23 @@ export function createAgentHandlers({
       return errorResponse(429, 'test-too-frequent', `测试过于频繁，请等待 ${Math.ceil(waitMs / 1000)} 秒后再试`)
     }
     lastTestAt.set(spec.id, startedAt)
+    // Inject the page-configured platform environment (and add its secret to
+    // the redaction list). A failure here must not block the test itself.
+    let injected = { env: {}, secrets: [] }
+    if (typeof platformEnvFor === 'function') {
+      try {
+        injected = (await platformEnvFor(spec.id)) ?? injected
+      } catch (error) {
+        logger?.warn?.(`[acpx-bridge] platform env for ${spec.id} failed: ${error?.message ?? error}`)
+      }
+    }
     let result
     try {
       result = await testAgent(spec, {
         run,
         logger,
+        env: injected.env,
+        extraSecrets: injected.secrets,
         secrets: typeof secretsFor === 'function' ? await secretsFor(spec) : [],
       })
     } catch (error) {

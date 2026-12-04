@@ -464,13 +464,21 @@ export async function testAgent(spec, {
   bin = process.env.ACPX_BIN || 'acpx',
   secrets = [],
   timeoutMs = TEST_TIMEOUT_MS,
+  env = null,
+  extraSecrets = [],
 } = {}) {
   const argv = buildTestArgv(spec, { bin })
   const startedAt = now()
-  const answer = await run(argv, { timeoutMs, maxBuffer: 1024 * 1024 })
+  const extra = env && typeof env === 'object' && Object.keys(env).length > 0 ? { env } : {}
+  const answer = await run(argv, { timeoutMs, maxBuffer: 1024 * 1024, ...extra })
   const durationMs = Math.max(0, now() - startedAt)
-  const stdout = clipOutput(redactSecretsList(stripAnsi(answer.stdout), secrets))
-  const stderr = clipOutput(redactSecretsList(stripAnsi(answer.stderr), secrets))
+  // Both the page's own key list and the injected platform secret are scrubbed.
+  const allSecrets = [
+    ...(Array.isArray(extraSecrets) ? extraSecrets : []),
+    ...(Array.isArray(secrets) ? secrets : []),
+  ]
+  const stdout = clipOutput(redactSecretsList(stripAnsi(answer.stdout), allSecrets))
+  const stderr = clipOutput(redactSecretsList(stripAnsi(answer.stderr), allSecrets))
   if (answer.notFound === true) {
     return { ok: false, exitCode: null, durationMs, stdout, stderr, diagnostic: 'acpx 未安装' }
   }

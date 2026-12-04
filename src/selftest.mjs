@@ -8,7 +8,7 @@ import { EventEmitter } from 'node:events'
 import { mkdir, mkdtemp, readFile, readdir, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { apply, buildAcpxArgs, buildSessionNewArgs, Config, inject } from './index.js'
+import { agentArgProblem, apply, buildAcpxArgs, buildSessionNewArgs, Config, effectiveDelegateModel, inject } from './index.js'
 import {
   allModelIds,
   baseDisplayName,
@@ -64,8 +64,34 @@ import {
   writeOpencodeKey,
   writeQwenKey,
 } from './agent-keys.js'
-import { AcpxBridgeAdapter } from './llm-adapter.js'
-import { translateOpenAi } from './openai-stream.js'
+import { AcpxBridgeAdapter, AUTH_ERROR_HINT, modelSetupError, platformNamesForModel } from './llm-adapter.js'
+import { requestChatCompletion, translateOpenAi } from './openai-stream.js'
+import {
+  KNOWN_AGENTS,
+  MAIN_PLATFORM_IDS,
+  PLATFORMS,
+  PLATFORM_IDS,
+  authEnvName,
+  credentialRefFor,
+  effectivePlatform,
+  getPlatform,
+  isKnownPlatform,
+  keyEnvNames,
+  mergePlatforms,
+  platformEnvFor,
+  sanitizePlatforms,
+  sourceFor,
+  validatePlatformsPatch,
+} from './platforms.js'
+import {
+  MAX_PLATFORMS_PAYLOAD_CHARS,
+  PLATFORM_ROUTE_METHODS,
+  PLATFORM_ROUTES,
+  buildPlatformsPayload,
+  clampPlatformsPayload,
+  createPlatformHandlers,
+  platformEnvPresent,
+} from './platform-api.js'
 import {
   DEFAULT_PREFS,
   PrefsStore,
@@ -233,7 +259,7 @@ assert.ok(toolChunks.findIndex(chunk => chunk.type === 'usage') < toolChunks.len
 // ---------------------------------------------------------------------------
 
 const clean = sanitizePrefs(DEFAULT_PREFS)
-assert.equal(clean.version, 1)
+assert.equal(clean.version, 2)
 assert.deepEqual(clean.disabledModels, [])
 assert.deepEqual(clean.displayNames, {})
 assert.equal(clean.baseURLOverride, '')
@@ -309,6 +335,193 @@ assert.equal(kept.defaults.timeoutMs, 120000)
 assert.equal(mergePrefs(kept, { defaults: { agent: 'opencode' } }).defaults.agent, 'opencode')
 
 // ---------------------------------------------------------------------------
+// Platform registry + credential helpers (pure, no IO)
+// ---------------------------------------------------------------------------
+
+assert.equal(KNOWN_AGENTS.length, 31)
+assert.equal(getPlatform('claude').envName, 'ANTHROPIC_API_KEY')
+assert.equal(getPlatform('claude').baseURLEnv, 'ANTHROPIC_BASE_URL')
+assert.equal(getPlatform('grok-build').authMethodId, 'xai.api_key')
+assert.equal(getPlatform('antigravity').supports, 'unsupported')
+assert.equal(getPlatform('deepseek-harness').supports, 'none')
+assert.equal(getPlatform('opencode').keyForm, 'existing')
+assert.equal(getPlatform('qwen').keyForm, 'existing')
+assert.equal(getPlatform('nope'), undefined)
+assert.equal(isKnownPlatform('claude'), true)
+assert.equal(isKnownPlatform('nope'), false)
+assert.equal(PLATFORM_IDS.length, new Set(PLATFORM_IDS).size)
+// every acpx built-in profile is covered, plus codebuddy (7-platform table only)
+for (const id of KNOWN_AGENTS) assert.ok(isKnownPlatform(id), `registry missing ${id}`)
+assert.ok(isKnownPlatform('codebuddy'))
+assert.equal(MAIN_PLATFORM_IDS.length, 12)
+for (const id of MAIN_PLATFORM_IDS) assert.ok(getPlatform(id), `main platform missing ${id}`)
+for (const spec of PLATFORMS) {
+  assert.ok(typeof spec.name === 'string' && spec.name.length > 0, `${spec.id}: name`)
+  assert.ok(['key', 'login', 'none', 'unsupported'].includes(spec.supports), `${spec.id}: supports`)
+  assert.ok(['page', 'existing', 'none'].includes(spec.keyForm), `${spec.id}: keyForm`)
+  assert.ok(typeof spec.note === 'string' && spec.note.length > 0, `${spec.id}: note`)
+  if (spec.supports === 'key') assert.ok(spec.keyForm === 'page' || spec.keyForm === 'existing', `${spec.id}: keyForm/supports`)
+  else assert.equal(spec.keyForm, 'none', `${spec.id}: non-key keyForm`)
+  assert.equal(typeof spec.login, 'string', `${spec.id}: login`)
+  assert.equal(typeof spec.envName, 'string', `${spec.id}: envName`)
+  assert.equal(typeof spec.authMethodId, 'string', `${spec.id}: authMethodId`)
+}
+
+// credential refs: uppercase + non-alphanumeric → _, valid dsh ref shape
+assert.equal(credentialRefFor('deepseek-harness'), 'ACPX_BRIDGE_PLATFORM_DEEPSEEK_HARNESS_KEY')
+assert.equal(credentialRefFor('grok-build'), 'ACPX_BRIDGE_PLATFORM_GROK_BUILD_KEY')
+for (const id of PLATFORM_IDS) assert.match(credentialRefFor(id), /^[A-Za-z_][A-Za-z0-9_]*$/)
+
+// acpx ACP auth-method env name (method id → ACPX_AUTH_*)
+assert.equal(authEnvName('xai.api_key'), 'ACPX_AUTH_XAI_API_KEY')
+assert.equal(authEnvName('openai-api-key'), 'ACPX_AUTH_OPENAI_API_KEY')
+assert.equal(authEnvName(''), '')
+assert.equal(authEnvName(null), '')
+
+// field sanitizers
+assert.equal(effectivePlatform('claude', { envName: 'MY_KEY', baseURL: 'https://gw.test/v1/' }).envName, 'MY_KEY')
+assert.equal(effectivePlatform('claude', { baseURL: 'https://gw.test/v1/' }).baseURL, 'https://gw.test/v1')
+assert.equal(effectivePlatform('claude', {}).envName, 'ANTHROPIC_API_KEY')
+assert.equal(platformEnvFor({ id: 'claude', secret: '' }) && Object.keys(platformEnvFor({ id: 'claude', secret: '' })).length, 0)
+
+// strict request validation (POST /prefs boundary)
+assert.deepEqual(validatePlatformsPatch({ claude: { envName: 'ANTHROPIC_API_KEY' } }), { ok: true })
+assert.deepEqual(validatePlatformsPatch({ claude: null }), { ok: true })
+assert.equal(validatePlatformsPatch({ nope: {} }).status, 400)
+assert.equal(validatePlatformsPatch({ claude: 'x' }).status, 400)
+assert.equal(validatePlatformsPatch({ claude: { bogus: 'x' } }).status, 400)
+assert.equal(validatePlatformsPatch({ claude: { envName: 'not a name' } }).status, 400)
+assert.equal(validatePlatformsPatch({ claude: { authMethodId: 'bad method!' } }).status, 400)
+assert.equal(validatePlatformsPatch({ claude: { baseURL: 'ftp://x' } }).status, 400)
+assert.equal(validatePlatformsPatch({ claude: { model: 'm'.repeat(201) } }).status, 400)
+assert.equal(validatePlatformsPatch({ claude: { envName: 7 } }).status, 400)
+
+// lenient read path: unknown ids / non-objects / invalid fields are dropped
+const v2Platforms = sanitizePrefs({
+  version: 2,
+  disabledModels: ['m1'],
+  displayNames: { m1: 'M1' },
+  baseURLOverride: 'http://x.test/v1',
+  platforms: {
+    claude: { envName: 'ANTHROPIC_API_KEY', baseURL: 'https://api.test', model: 'real', bogus: 'x' },
+    'deepseek-harness': { envName: 'DEEPSEEK_KEY' },
+    nope: { envName: 'NOPE_KEY' },
+    codex: 'not an object',
+    gemini: { envName: '1BAD', authMethodId: 'bad method!', baseURL: 'ftp://x', model: 'm'.repeat(201) },
+  },
+})
+assert.equal(v2Platforms.version, 2)
+assert.deepEqual(v2Platforms.platforms.claude, {
+  envName: 'ANTHROPIC_API_KEY', baseURL: 'https://api.test', model: 'real',
+})
+assert.deepEqual(v2Platforms.platforms['deepseek-harness'], { envName: 'DEEPSEEK_KEY' })
+assert.equal(v2Platforms.platforms.nope, undefined)
+assert.equal(v2Platforms.platforms.codex, undefined)
+assert.deepEqual(v2Platforms.platforms.gemini, {})
+
+// v1 → v2 migration keeps every old field and adds an empty platforms table
+const migratedV1 = sanitizePrefs({
+  version: 1,
+  disabledModels: ['m1'],
+  displayNames: { m1: 'M1' },
+  baseURLOverride: 'http://old.test/v1',
+  defaults: { agent: 'qwen', mode: 'session', approve: 'all', format: 'json', timeoutMs: 120000 },
+  updatedAt: '2026-01-01T00:00:00.000Z',
+})
+assert.equal(migratedV1.version, 2)
+assert.deepEqual(migratedV1.platforms, {})
+assert.deepEqual(migratedV1.disabledModels, ['m1'])
+assert.deepEqual(migratedV1.displayNames, { m1: 'M1' })
+assert.equal(migratedV1.baseURLOverride, 'http://old.test/v1')
+assert.equal(migratedV1.defaults.agent, 'qwen')
+assert.equal(migratedV1.defaults.mode, 'session')
+assert.equal(migratedV1.defaults.timeoutMs, 120000)
+assert.equal(migratedV1.updatedAt, '2026-01-01T00:00:00.000Z')
+
+// per-platform, per-field merge; null removes one platform
+const platformMerged = mergePlatforms(
+  { claude: { envName: 'ANTHROPIC_API_KEY', model: 'm1' } },
+  { claude: { model: 'm2' }, codex: { envName: 'OPENAI_API_KEY' } },
+)
+assert.deepEqual(platformMerged.claude, { envName: 'ANTHROPIC_API_KEY', model: 'm2' })
+assert.deepEqual(platformMerged.codex, { envName: 'OPENAI_API_KEY' })
+assert.equal(mergePlatforms(platformMerged, { claude: null }).claude, undefined)
+// an empty string clears the field; an invalid value is ignored (keeps current)
+assert.deepEqual(
+  mergePlatforms({ claude: { envName: 'A_KEY', model: 'm' } }, { claude: { envName: '' } }).claude,
+  { model: 'm' },
+)
+assert.deepEqual(
+  mergePlatforms({ claude: { envName: 'A_KEY' } }, { claude: { envName: '1bad' } }).claude,
+  { envName: 'A_KEY' },
+)
+// mergePrefs applies the same semantics through the document
+const docMerged = mergePrefs(clean, { platforms: { claude: { envName: 'X_KEY' } } })
+assert.deepEqual(docMerged.platforms, { claude: { envName: 'X_KEY' } })
+assert.equal(mergePrefs(docMerged, { platforms: { claude: null } }).platforms.claude, undefined)
+
+// platformEnvFor: secret → envName + ACPX_AUTH_*; baseURL → baseURLEnv
+assert.deepEqual(
+  platformEnvFor({ id: 'claude', secret: 'sk-claude', baseURL: 'https://gw.test/v1' }),
+  { ANTHROPIC_API_KEY: 'sk-claude', ANTHROPIC_BASE_URL: 'https://gw.test/v1' },
+)
+assert.deepEqual(
+  platformEnvFor({ id: 'grok-build', secret: 'xai-secret' }),
+  { XAI_API_KEY: 'xai-secret', ACPX_AUTH_XAI_API_KEY: 'xai-secret' },
+)
+// no secret → no key variables (old behaviour: empty env)
+assert.deepEqual(platformEnvFor({ id: 'claude', secret: '' }), {})
+// no baseURLEnv (gemini) → the address is dropped, the key still injected
+assert.deepEqual(platformEnvFor({ id: 'gemini', secret: 'g-key', baseURL: 'https://gw.test' }), { GEMINI_API_KEY: 'g-key' })
+// an invalid address is dropped, never injected
+assert.deepEqual(platformEnvFor({ id: 'claude', secret: 'k', baseURL: 'ftp://nope' }), { ANTHROPIC_API_KEY: 'k' })
+// overrides pick a different variable name and a different auth method
+assert.deepEqual(
+  platformEnvFor({ id: 'claude', overrides: { envName: 'MY_CLAUDE_KEY', authMethodId: 'anthropic.api_key' }, secret: 'k' }),
+  { MY_CLAUDE_KEY: 'k', ACPX_AUTH_ANTHROPIC_API_KEY: 'k' },
+)
+
+// source badge decision: page / env / cli / none
+assert.equal(sourceFor({ configured: true, storedSource: 'file', supports: 'key' }), 'page')
+assert.equal(sourceFor({ configured: false, envPresent: true, supports: 'key' }), 'env')
+assert.equal(sourceFor({ configured: false, envPresent: false, supports: 'login' }), 'cli')
+assert.equal(sourceFor({ configured: false, envPresent: false, supports: 'none' }), 'none')
+assert.equal(sourceFor({ configured: false, envPresent: true, supports: 'unsupported' }), 'none')
+
+// 「环境变量」来源只看承载密钥的变量：envName + 由 authMethodId 推导的 ACPX_AUTH_*，
+// 服务地址变量 baseURLEnv 不算（只设 ANTHROPIC_BASE_URL 不等于密钥已配置）
+assert.deepEqual(keyEnvNames('claude', {}), ['ANTHROPIC_API_KEY'])
+assert.deepEqual(keyEnvNames('grok-build', {}), ['XAI_API_KEY', 'ACPX_AUTH_XAI_API_KEY'])
+assert.deepEqual(
+  keyEnvNames('claude', { envName: 'MY_CLAUDE_KEY', authMethodId: 'anthropic.api_key' }),
+  ['MY_CLAUDE_KEY', 'ACPX_AUTH_ANTHROPIC_API_KEY'],
+)
+assert.equal(keyEnvNames('claude', {}).includes('ANTHROPIC_BASE_URL'), false)
+assert.equal(platformEnvPresent('claude', {}, { ANTHROPIC_BASE_URL: 'https://gw.test' }), false)
+assert.equal(platformEnvPresent('claude', {}, { ANTHROPIC_API_KEY: 'sk-env' }), true)
+assert.equal(platformEnvPresent('grok-build', {}, { ACPX_AUTH_XAI_API_KEY: 'xai-env' }), true)
+assert.equal(platformEnvPresent('claude', {}, { ANTHROPIC_API_KEY: '   ' }), false)
+assert.equal(
+  platformEnvPresent('claude', { envName: 'MY_CLAUDE_KEY' }, { ANTHROPIC_API_KEY: 'sk-env' }),
+  false,
+)
+{
+  const baseURLOnly = buildPlatformsPayload({
+    prefs: { platforms: { claude: { baseURL: 'https://gw.test/v1' } } },
+    credentials: {},
+    env: { ANTHROPIC_BASE_URL: 'https://gw.test/v1' },
+  })
+  const row = baseURLOnly.platforms.find(entry => entry.id === 'claude')
+  assert.equal(row.envPresent, false)
+  assert.equal(row.source, 'none')
+
+  const keyVar = buildPlatformsPayload({ credentials: {}, env: { ANTHROPIC_API_KEY: 'sk-env' } })
+  const keyRow = keyVar.platforms.find(entry => entry.id === 'claude')
+  assert.equal(keyRow.envPresent, true)
+  assert.equal(keyRow.source, 'env')
+}
+
+// ---------------------------------------------------------------------------
 // Model filtering + display names
 // ---------------------------------------------------------------------------
 
@@ -342,7 +555,7 @@ assert.ok(!filteredModels.some(model => model.id === 'my/opencode/b-free'))
 // resolveModel refuses a disabled model with an explicit error
 await assert.rejects(
   () => filteredAdapter.resolveModel(PROVIDER, 'my/opencode/b-free'),
-  /disabled/,
+  /停用/,
 )
 // ... and still resolves an enabled one
 const stillThere = await filteredAdapter.resolveModel(PROVIDER, 'my/opencode/a-free')
@@ -354,6 +567,106 @@ const liveAdapter = new AcpxBridgeAdapter({ tools, prefs: () => livePrefs, wireM
 assert.equal((await liveAdapter.listModels(PROVIDER)).length, 4)
 livePrefs = { ...clean, disabledModels: ['default'] }
 assert.equal((await liveAdapter.listModels(PROVIDER)).length, 3)
+
+// ---------------------------------------------------------------------------
+// Model setup errors: placeholder / disabled / missing credential / AUTH
+// ---------------------------------------------------------------------------
+
+// placeholder `default` → MODEL_UNCONFIGURED with the exact action path
+const unconfigured = modelSetupError('default', clean, tools)
+assert.equal(unconfigured.code, 'MODEL_UNCONFIGURED')
+assert.match(unconfigured.message, /左下角「设置」/)
+assert.match(unconfigured.message, /「平台凭据」/)
+assert.match(unconfigured.message, /Qwen/)
+assert.match(unconfigured.message, /占位模型/)
+
+// the owning platform names come from tools, deduplicated and capped at six
+assert.equal(platformNamesForModel('default', tools), 'Qwen')
+assert.equal(platformNamesForModel('missing', tools), '所属平台')
+const manyOwners = Array.from({ length: 8 }, (_, index) => ({
+  name: ['kimi', 'trae', 'opencode', 'qwen', 'codebuddy', 'claude', 'codex', 'gemini'][index],
+  models: ['default'],
+}))
+assert.match(platformNamesForModel('default', manyOwners), /等 8 个平台/)
+assert.equal(platformNamesForModel('default', manyOwners).split('、').length, 6)
+
+// disabled model → MODEL_DISABLED (checked before the placeholder rule)
+const disabledSetup = modelSetupError('default', { ...clean, disabledModels: ['default'] }, tools)
+assert.equal(disabledSetup.code, 'MODEL_DISABLED')
+assert.match(disabledSetup.message, /模型显示/)
+assert.match(disabledSetup.message, /左下角「设置」/)
+
+// the adapter's resolveModel carries the same codes/messages
+await assert.rejects(
+  () => new AcpxBridgeAdapter({ tools, prefs: clean, wireModels: {} }).resolveModel(PROVIDER, 'default'),
+  error => error.code === 'MODEL_UNCONFIGURED' && /左下角「设置」/.test(error.message),
+)
+await assert.rejects(
+  () => new AcpxBridgeAdapter({ tools, prefs: { ...clean, disabledModels: ['default'] }, wireModels: {} })
+    .resolveModel(PROVIDER, 'default'),
+  error => error.code === 'MODEL_DISABLED' && /模型显示/.test(error.message),
+)
+
+// stream repeats the pre-flight check for callers that skipped resolveModel
+{
+  const streamAdapter = new AcpxBridgeAdapter({
+    tools,
+    prefs: clean,
+    wireModels: {},
+    resolveConnection: async () => ({ baseURL: 'http://x.test/v1', apiKey: 'k', wireModels: {} }),
+  })
+  await assert.rejects(async () => {
+    for await (const _chunk of streamAdapter.stream({ model: 'default', messages: [] })) {
+      // no chunk is expected
+    }
+  }, error => error.code === 'MODEL_UNCONFIGURED' && /左下角「设置」/.test(error.message))
+}
+
+// missing endpoint key → Chinese MISSING_CREDENTIAL guidance, code preserved
+await assert.rejects(
+  () => requestChatCompletion(
+    { model: 'gs/deepseek-flash-deepseek.com', messages: [] },
+    { baseURL: 'http://x.test/v1', apiKey: '' },
+  ),
+  error => error.code === 'MISSING_CREDENTIAL'
+    && /授权：模型端点/.test(error.message)
+    && /左下角「设置」/.test(error.message)
+    && /ACPX_BRIDGE_API_KEY/.test(error.message),
+)
+
+// an AUTH failure is wrapped (cause kept, code kept) with both places to check
+{
+  const savedFetch = globalThis.fetch
+  globalThis.fetch = async () => ({
+    ok: false,
+    status: 401,
+    text: async () => '{"error":{"message":"invalid api key"}}',
+  })
+  try {
+    const authAdapter = new AcpxBridgeAdapter({
+      tools: [{ name: 'qwen', models: ['real-model'] }],
+      prefs: clean,
+      wireModels: {},
+      resolveConnection: async () => ({ baseURL: 'http://x.test/v1', apiKey: 'k', wireModels: {} }),
+    })
+    let caught = null
+    try {
+      for await (const _chunk of authAdapter.stream({ model: 'real-model', messages: [] })) {
+        // no chunk is expected
+      }
+    } catch (error) {
+      caught = error
+    }
+    assert.ok(caught, 'the AUTH error must be thrown')
+    assert.equal(caught.code, 'AUTH')
+    assert.match(caught.message, /授权：模型端点/)
+    assert.match(caught.message, /平台凭据/)
+    assert.equal(caught.cause?.code, 'AUTH')
+    assert.ok(AUTH_ERROR_HINT.length > 0)
+  } finally {
+    globalThis.fetch = savedFetch
+  }
+}
 
 // ---------------------------------------------------------------------------
 // Endpoint source label
@@ -603,6 +916,8 @@ const dirStat = await stat(join(dir, 'storages', 'acpx-bridge'))
 assert.equal(dirStat.mode & 0o777, 0o700)
 const onDisk = JSON.parse(await readFile(prefsPath, 'utf8'))
 assert.deepEqual(onDisk.disabledModels, ['gs/x'])
+assert.equal(onDisk.version, 2) // v1 documents are rewritten as v2
+assert.deepEqual(onDisk.platforms, {})
 
 // two overlapping writes serialize: each merges against the committed document
 await Promise.all([
@@ -623,6 +938,34 @@ await writePrefsFile(prefsPath, { version: 1, disabledModels: [1, 2] })
 const reloaded = new PrefsStore({ file: prefsPath, logger: null })
 await reloaded.load()
 assert.deepEqual(reloaded.read().disabledModels, [])
+
+// a real version-1 document loads with its fields intact and is saved as v2
+{
+  const migrationDir = await mkdtemp(join(tmpdir(), 'acpx-bridge-prefs-migration-'))
+  const migrationFile = join(migrationDir, 'prefs.json')
+  await writePrefsFile(migrationFile, {
+    version: 1,
+    disabledModels: ['old/model'],
+    displayNames: { 'old/model': 'Old' },
+    baseURLOverride: 'http://old.test/v1',
+    defaults: { agent: 'qwen', mode: 'session', approve: 'all', format: 'json', timeoutMs: 120000 },
+    updatedAt: '2026-01-01T00:00:00.000Z',
+  })
+  const migrationStore = new PrefsStore({ file: migrationFile, logger: null })
+  await migrationStore.load()
+  const loaded = migrationStore.read()
+  assert.equal(loaded.version, 2)
+  assert.deepEqual(loaded.platforms, {})
+  assert.deepEqual(loaded.disabledModels, ['old/model'])
+  assert.deepEqual(loaded.displayNames, { 'old/model': 'Old' })
+  assert.equal(loaded.defaults.agent, 'qwen')
+  await migrationStore.update({ platforms: { claude: { envName: 'MY_CLAUDE_KEY' } } })
+  const migrationDisk = JSON.parse(await readFile(migrationFile, 'utf8'))
+  assert.equal(migrationDisk.version, 2)
+  assert.deepEqual(migrationDisk.platforms, { claude: { envName: 'MY_CLAUDE_KEY' } })
+  assert.deepEqual(migrationDisk.disabledModels, ['old/model'])
+  assert.equal(migrationDisk.defaults.mode, 'session')
+}
 
 // ---------------------------------------------------------------------------
 // Route handlers (WHATWG Fetch in / Response out — no socket, no network)
@@ -762,6 +1105,41 @@ assert.equal(isModelDisabled(handlerStore.read(), 'my/opencode/b-free'), true)
   assert.deepEqual((await response.json()).prefs.disabledModels, [])
 }
 
+// POST /prefs platforms: valid patch merges; invalid id / unknown field → 400
+{
+  const valid = await handlers.prefs(apiRequest(ROUTES.prefs, {
+    method: 'POST',
+    headers: { ...sameOriginHeaders, 'content-type': 'application/json' },
+    body: JSON.stringify({ platforms: { claude: { envName: 'MY_CLAUDE_KEY' } } }),
+  }))
+  assert.equal(valid.status, 200)
+  assert.deepEqual((await valid.json()).prefs.platforms, { claude: { envName: 'MY_CLAUDE_KEY' } })
+
+  const invalidId = await handlers.prefs(apiRequest(ROUTES.prefs, {
+    method: 'POST',
+    headers: { ...sameOriginHeaders, 'content-type': 'application/json' },
+    body: JSON.stringify({ platforms: { nope: { envName: 'X_KEY' } } }),
+  }))
+  assert.equal(invalidId.status, 400)
+  assert.equal((await invalidId.json()).error.code, 'invalid-platforms')
+
+  const invalidField = await handlers.prefs(apiRequest(ROUTES.prefs, {
+    method: 'POST',
+    headers: { ...sameOriginHeaders, 'content-type': 'application/json' },
+    body: JSON.stringify({ platforms: { claude: { bogus: 'x' } } }),
+  }))
+  assert.equal(invalidField.status, 400)
+
+  const tooMany = { platforms: {} }
+  for (let index = 0; index < 65; index += 1) tooMany.platforms[`unknown-${index}`] = null
+  const oversizedPlatforms = await handlers.prefs(apiRequest(ROUTES.prefs, {
+    method: 'POST',
+    headers: { ...sameOriginHeaders, 'content-type': 'application/json' },
+    body: JSON.stringify(tooMany),
+  }))
+  assert.equal(oversizedPlatforms.status, 413)
+}
+
 // POST /prefs body over the cap
 {
   const response = await handlers.prefs(apiRequest(ROUTES.prefs, {
@@ -832,6 +1210,105 @@ assert.equal(isModelDisabled(handlerStore.read(), 'my/opencode/b-free'), true)
 }
 
 // ---------------------------------------------------------------------------
+// /platforms payload + cache (pure assembly + WHATWG Fetch handlers)
+// ---------------------------------------------------------------------------
+
+{
+  const platformPayload = buildPlatformsPayload({
+    prefs: { platforms: { claude: { envName: 'MY_CLAUDE_KEY', baseURL: 'https://gw.test/v1' } } },
+    credentials: {
+      claude: { configured: true, source: 'file', writable: true },
+      codex: { configured: false, writable: true },
+      kimi: { configured: false, writable: true },
+    },
+    env: { MY_CLAUDE_KEY: 'sk-page-SECRET-1234', OPENAI_API_KEY: 'sk-env-SECRET-5678' },
+  })
+  assert.equal(platformPayload.platforms.length, PLATFORMS.length)
+  const claudeRow = platformPayload.platforms.find(row => row.id === 'claude')
+  assert.equal(claudeRow.source, 'page')
+  assert.equal(claudeRow.supported, true)
+  assert.equal(claudeRow.effective.envName, 'MY_CLAUDE_KEY')
+  assert.equal(claudeRow.effective.baseURL, 'https://gw.test/v1')
+  assert.equal(claudeRow.keyRef, credentialRefFor('claude'))
+  assert.equal(claudeRow.credential.configured, true)
+  const codexRow = platformPayload.platforms.find(row => row.id === 'codex')
+  assert.equal(codexRow.source, 'env') // env presence, no stored credential
+  const kimiRow = platformPayload.platforms.find(row => row.id === 'kimi')
+  assert.equal(kimiRow.source, 'cli')
+  const dshRow = platformPayload.platforms.find(row => row.id === 'deepseek-harness')
+  assert.equal(dshRow.source, 'none')
+  const agyRow = platformPayload.platforms.find(row => row.id === 'antigravity')
+  assert.equal(agyRow.supported, false)
+  assert.equal(agyRow.source, 'none')
+  // counts cover every row and count the badge vocabulary
+  const countSum = Object.values(platformPayload.counts).reduce((sum, value) => sum + value, 0)
+  assert.equal(countSum, PLATFORMS.length)
+  // the response must never carry a secret, even though the env fixture has one
+  const platformWire = JSON.stringify(platformPayload)
+  assert.equal(platformWire.includes('sk-page-SECRET-1234'), false)
+  assert.equal(platformWire.includes('sk-env-SECRET-5678'), false)
+  assert.equal(platformWire.includes('secret'), false)
+
+  // a giant document is clamped to 64 KiB (rows are dropped, flagged)
+  const huge = {
+    ok: true,
+    platforms: PLATFORMS.map(row => ({
+      id: row.id,
+      name: row.name,
+      supported: true,
+      keyForm: row.keyForm,
+      keyRef: credentialRefFor(row.id),
+      effective: { envName: 'X'.repeat(500), authMethodId: 'a'.repeat(500), baseURLEnv: 'B'.repeat(500), baseURL: `https://x.test/${'p'.repeat(500)}`, model: 'm'.repeat(500) },
+      credential: { configured: false, source: '', writable: true },
+      envPresent: false,
+      source: 'none',
+      login: 'l'.repeat(2_000),
+      note: 'n'.repeat(5_000),
+    })),
+    counts: { page: 0, env: 0, cli: 0, none: PLATFORMS.length },
+  }
+  const clampedPlatforms = clampPlatformsPayload(huge)
+  assert.ok(Buffer.byteLength(JSON.stringify(clampedPlatforms), 'utf8') <= MAX_PLATFORMS_PAYLOAD_CHARS)
+
+  // route handler: GET only, same-origin, 10s cache, ?force=1 bypass, invalidate()
+  let statusCalls = 0
+  const platformHandlers = createPlatformHandlers({
+    status: async () => {
+      statusCalls += 1
+      return { ok: true, platforms: [], counts: { page: 0, env: 0, cli: 0, none: 0 } }
+    },
+    logger: null,
+    now: () => clock,
+    cacheMs: 10_000,
+  })
+  assert.deepEqual(platformHandlers.routes.map(route => route.path), [PLATFORM_ROUTES.list])
+  assert.deepEqual(platformHandlers.routes[0].methods, ['GET'])
+  assert.equal(platformHandlers.routes[0].requestBody, 'buffered')
+  assert.ok(Object.values(PLATFORM_ROUTE_METHODS).every(methods => methods.every(entry => ['GET', 'HEAD', 'POST'].includes(entry))))
+
+  const listOne = await platformHandlers.list(apiRequest(PLATFORM_ROUTES.list, { headers: sameOriginHeaders }))
+  assert.equal(listOne.status, 200)
+  const listTwo = await platformHandlers.list(apiRequest(PLATFORM_ROUTES.list, { headers: sameOriginHeaders }))
+  assert.equal(listTwo.status, 200)
+  assert.equal(statusCalls, 1) // 10s cache
+  const forced = await platformHandlers.list(apiRequest(`${PLATFORM_ROUTES.list}?force=1`, { headers: sameOriginHeaders }))
+  assert.equal(forced.status, 200)
+  assert.equal(statusCalls, 2)
+  platformHandlers.invalidate()
+  await platformHandlers.list(apiRequest(PLATFORM_ROUTES.list, { headers: sameOriginHeaders }))
+  assert.equal(statusCalls, 3)
+  const foreign = await platformHandlers.list(apiRequest(PLATFORM_ROUTES.list, {
+    headers: { host: '127.0.0.1:3082', origin: 'http://evil.test' },
+  }))
+  assert.equal(foreign.status, 403)
+  const wrongMethod = await platformHandlers.list(apiRequest(PLATFORM_ROUTES.list, {
+    method: 'POST',
+    headers: sameOriginHeaders,
+  }))
+  assert.equal(wrongMethod.status, 405)
+}
+
+// ---------------------------------------------------------------------------
 // Plugin wiring: Connection Fetch routes registered through a fake connection
 // ---------------------------------------------------------------------------
 
@@ -878,6 +1355,7 @@ assert.equal(isModelDisabled(handlerStore.read(), 'my/opencode/b-free'), true)
   ]
   assert.deepEqual(registeredRoutes.map(route => route.path), [
     ROUTES.state, ROUTES.prefs, ROUTES.verify, ROUTES.acpxCheck, ...agentRoutePaths,
+    PLATFORM_ROUTES.list,
   ])
   for (const route of registeredRoutes) {
     assert.deepEqual(Object.keys(route).sort(), ['fetch', 'methods', 'path', 'requestBody'])
@@ -887,6 +1365,7 @@ assert.equal(isModelDisabled(handlerStore.read(), 'my/opencode/b-free'), true)
   assert.deepEqual(registeredRoutes.map(route => route.methods), [
     ['GET'], ['POST'], ['POST'], ['POST'],
     ['GET'], ['POST'], ['GET'], ['POST'], ['POST'], ['POST'], ['POST'], ['POST'], ['POST'],
+    ['GET'],
   ])
   assert.ok(emitted.some(event => event[0] === 'llm/adapters-updated'))
 
@@ -1643,6 +2122,158 @@ const agentHandlersWith = (jobs, overrides = {}) => createAgentHandlers(Object.a
 }
 
 // ---------------------------------------------------------------------------
+// /agents/test accepts every known platform and injects the page environment
+// ---------------------------------------------------------------------------
+
+{
+  let deliveredEnv = null
+  let askedFor = ''
+  const jobs = createJobStore({ spawnImpl: () => fakeChild() })
+  const handlerSet = agentHandlersWith(jobs, {
+    run: async (_argv, options) => {
+      deliveredEnv = options?.env ?? null
+      return okRun('pong key sk-platform-1234')
+    },
+    platformEnvFor: async id => {
+      askedFor = id
+      return { env: { ANTHROPIC_API_KEY: 'sk-platform-1234' }, secrets: ['sk-platform-1234'] }
+    },
+  })
+  const response = await handlerSet.test(apiRequest(AGENT_ROUTES.test, {
+    method: 'POST',
+    headers: jsonHeaders,
+    body: JSON.stringify({ agent: 'claude' }),
+  }))
+  assert.equal(response.status, 200)
+  const payload = await response.json()
+  assert.equal(payload.ok, true)
+  assert.equal(payload.agent, 'claude')
+  assert.equal(askedFor, 'claude') // the page-configured env was resolved
+  assert.deepEqual(deliveredEnv, { ANTHROPIC_API_KEY: 'sk-platform-1234' })
+  assert.equal(JSON.stringify(payload).includes('sk-platform-1234'), false)
+  assert.ok(payload.stdout.includes('****'))
+
+  // the seven-platform-only routes still say "not supported" for a 31st platform
+  const login = await handlerSet.login(apiRequest(AGENT_ROUTES.login, {
+    method: 'POST', headers: jsonHeaders, body: JSON.stringify({ agent: 'claude' }),
+  }))
+  assert.equal(login.status, 400)
+  assert.equal((await login.json()).error.code, 'login-not-supported')
+  const unknown = await handlerSet.test(apiRequest(AGENT_ROUTES.test, {
+    method: 'POST', headers: jsonHeaders, body: JSON.stringify({ agent: 'definitely-not-an-agent' }),
+  }))
+  assert.equal(unknown.status, 404)
+  assert.equal((await unknown.json()).error.code, 'unknown-agent')
+}
+
+// pure agent/model validation used by acpx_delegate execution
+assert.equal(agentArgProblem({ agent: 'nope', agentChoices: ['deepseek-harness'] }).startsWith('未知的 agent'), true)
+assert.equal(agentArgProblem({ agent: 'claude', agentChoices: ['deepseek-harness'] }), '')
+assert.match(
+  agentArgProblem({ agent: 'claude', agentChoices: ['deepseek-harness'], model: 'm', toolModels: new Map() }),
+  /未配置模型/,
+)
+assert.equal(
+  agentArgProblem({
+    agent: 'qwen',
+    agentChoices: ['qwen'],
+    model: 'm',
+    toolModels: new Map([['qwen', ['m']]]),
+  }),
+  '',
+)
+assert.match(
+  agentArgProblem({
+    agent: 'qwen',
+    agentChoices: ['qwen'],
+    model: 'other',
+    toolModels: new Map([['qwen', ['m']]]),
+  }),
+  /not configured for agent/,
+)
+
+// 设置页默认模型：显式参数优先；未传参数时用 prefs.platforms[agent].model
+assert.deepEqual(
+  effectiveDelegateModel({ argModel: 'arg-model', platformModel: 'page-model' }),
+  { model: 'arg-model', source: 'arg' },
+)
+assert.deepEqual(
+  effectiveDelegateModel({ argModel: '', platformModel: 'page-model' }),
+  { model: 'page-model', source: 'platform' },
+)
+assert.deepEqual(effectiveDelegateModel({}), { model: '', source: '' })
+assert.deepEqual(effectiveDelegateModel({ argModel: '  ', platformModel: ' page-model ' }), {
+  model: 'page-model',
+  source: 'platform',
+})
+// 来自设置页的模型允许 agent 不在 tools 配置里（这正是它的用途）……
+assert.equal(
+  agentArgProblem({
+    agent: 'claude',
+    agentChoices: ['qwen'],
+    model: 'page-model',
+    toolModels: new Map(),
+    allowUnlistedModel: true,
+  }),
+  '',
+)
+// ……而显式参数模型仍按原规则校验
+assert.match(
+  agentArgProblem({ agent: 'claude', agentChoices: ['qwen'], model: 'page-model', toolModels: new Map() }),
+  /未配置模型/,
+)
+// 设置页模型同样用于 --model argv
+assert.deepEqual(
+  buildAcpxArgs({
+    task: 'ping',
+    agent: 'claude',
+    model: effectiveDelegateModel({ argModel: '', platformModel: 'page-model' }).model,
+  }),
+  ['--format', 'quiet', '--approve-reads', '--model', 'page-model', 'claude', 'exec', 'ping'],
+)
+
+// 设置页默认模型被停用时，acpx_delegate 在启动子进程之前就拒绝
+{
+  const home = await mkdtemp(join(tmpdir(), 'acpx-bridge-page-model-'))
+  const prefsPath = join(home, 'storages', 'acpx-bridge', 'prefs.json')
+  await writePrefsFile(prefsPath, {
+    version: 2,
+    disabledModels: ['page-model-disabled'],
+    displayNames: {},
+    platforms: { gemini: { model: 'page-model-disabled' } },
+    defaults: { ...DEFAULT_PREFS.defaults },
+  })
+  const registeredTools = []
+  const ctx = {
+    logger: () => ({ warn: () => {}, debug: () => {}, info: () => {} }),
+    effect(fn) { fn(); return () => {} },
+    on() { return () => {} },
+    emit() {},
+    get() { return undefined },
+    inject() {},
+    tools: { register(tool) { registeredTools.push(tool) } },
+    llm: { registerAdapter() {} },
+  }
+  const previousHome = process.env.DSH_HOME
+  process.env.DSH_HOME = home
+  try {
+    await apply(ctx, Config({ tools: [{ name: 'qwen', models: ['qwen-model'] }], wireModels: {} }))
+  } finally {
+    if (previousHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = previousHome
+  }
+  const delegate = registeredTools.find(tool => tool.name === 'acpx_delegate')
+  assert.ok(delegate, 'acpx_delegate is registered')
+  // gemini 不在 tools 里，模型来自设置页 → 停用后必须拒绝，且不得启动子进程
+  const refused = await delegate.execute({ task: 'ping', agent: 'gemini' }, { signal: undefined })
+  assert.equal(refused.ok, false)
+  assert.equal(refused.command, '')
+  assert.match(refused.diagnostic, /设置页默认模型/)
+  assert.match(refused.diagnostic, /停用/)
+  assert.match(refused.diagnostic, /page-model-disabled/)
+}
+
+// ---------------------------------------------------------------------------
 // 密钥写盘：qwen 保留其它 agent 与未知字段；opencode 校验失败回滚
 // ---------------------------------------------------------------------------
 
@@ -1807,4 +2438,4 @@ const agentHandlersWith = (jobs, overrides = {}) => createAgentHandlers(Object.a
 }
 
 
-console.log('✓ dsh-acpx-bridge selftest passed (config, adapter, prefs, model filtering, Fetch route fence + handlers, verify cooldown + probes, tool-call SSE, command building, 7-platform auth table + probes, login jobs + SSE frames, key write/rollback, test cooldown)')
+console.log('✓ dsh-acpx-bridge selftest passed (config, adapter, prefs v2 + platform migration/merge, 32-platform credential registry + ref/auth env + injection + source, model setup guidance (placeholder/disabled/missing-key/AUTH), Fetch route fence + handlers incl. GET /platforms + prefs platforms validation, verify cooldown + probes, tool-call SSE, command building + agent argument validation, 7-platform auth table + probes, login jobs + SSE frames, key write/rollback, test cooldown + platform env injection)')

@@ -1,6 +1,7 @@
 # dsh-acpx-bridge bundle patch：由 plugin_manager install_bundle 读取。
 # name 用包名（不是绝对路径），这样 profile 里解析到 node_modules 链接的包。
-# 密钥只从环境变量注入，绝不写入本文件。
+# 密钥不写入本文件；下面的 !!js 环境变量注入是可选的（也可以启动后在设置页里填）。
+# 平台密钥由设置页「平台凭据」写入凭据库并在执行时注入，同样不需要写进本文件。
 # baseURL 可用 ACPX_BRIDGE_BASE_URL 覆盖（不设置则用 config.js 里的默认端点）。
 - insert:
     - id: acpx-bridge

@@ -51,10 +51,12 @@ import {
   createApiHandlers,
   verifyConnection,
 } from './api.js'
-import { AGENTS, MAX_MODEL_HINT_CHARS, probeAgent } from './agents.js'
+import { AGENTS, MAX_MODEL_HINT_CHARS, maskKey, probeAgent } from './agents.js'
 import { createAgentHandlers } from './agent-api.js'
-import { readAgentSecrets } from './agent-keys.js'
+import { readAgentSecrets, redactSecretsList } from './agent-keys.js'
 import { createJobStore } from './agent-jobs.js'
+import { KNOWN_AGENTS, PLATFORMS, credentialRefFor, getPlatform, platformEnvFor } from './platforms.js'
+import { buildPlatformsPayload, createPlatformHandlers } from './platform-api.js'
 
 const execFileAsync = promisify(execFile)
 
@@ -76,16 +78,6 @@ const MAX_RENDER_CHARS = 12_000
 const ACPX_CACHE_MS = 10_000
 /** How long the seven-platform authorization probe is cached. */
 const AGENTS_CACHE_MS = 30_000
-
-// acpx built-in profile names (see https://acpx.sh/agents.html) — exposed to
-// the model as a hint only; any custom ACP server works via `--agent`.
-const KNOWN_AGENTS = [
-  'codex', 'claude', 'gemini', 'cursor', 'copilot', 'opencode', 'qwen',
-  'kimi', 'droid', 'goose', 'iflow', 'junie', 'kilocode', 'kiro', 'mcode',
-  'mux', 'pool', 'qoder', 'trae', 'zeroclaw', 'pi', 'openclaw',
-  'deepseek-harness', 'devin', 'factory', 'fast-agent', 'fx', 'grok-build',
-  'antigravity', 'ante', 'octomind',
-]
 
 /** Read this package's version for the settings page. */
 function readPluginVersion(logger) {
@@ -166,6 +158,71 @@ function truncateForStore(text) {
 }
 
 // ---------------------------------------------------------------------------
+// Tool-argument validation (pure; unit-tested without spawning acpx)
+// ---------------------------------------------------------------------------
+
+/**
+ * Pick the model for one `acpx_delegate` run.
+ *
+ * The call argument wins. When it is absent, the per-platform default model
+ * saved on the settings page (`prefs.platforms[agent].model`) applies. This is
+ * selection only — the caller still runs the disabled-model check on the
+ * result, whichever source produced it.
+ *
+ * @returns `{ model, source }`; `source` is `'arg'`, `'platform'` or `''`.
+ */
+export function effectiveDelegateModel({ argModel = '', platformModel = '' } = {}) {
+  const fromArg = typeof argModel === 'string' ? argModel.trim() : ''
+  if (fromArg) return { model: fromArg, source: 'arg' }
+  const fromPage = typeof platformModel === 'string' ? platformModel.trim() : ''
+  if (fromPage) return { model: fromPage, source: 'platform' }
+  return { model: '', source: '' }
+}
+
+/**
+ * Validate the `acpx_delegate` agent/model pair.
+ *
+ * The tool's `agent` parameter is a free string because the schema cannot carry
+ * a live enum, so this is the enforcement point. The allowed set is the union
+ * of the configured command tools and the built-in acpx profiles — an
+ * unconfigured but known platform is allowed (only a model needs a tool row).
+ *
+ * `allowUnlistedModel` marks a model that came from the settings page rather
+ * than from the call arguments: that value is authoritative and may name an
+ * agent or a model the `tools` list does not carry (that is exactly what the
+ * per-platform default model is for). An explicitly passed model keeps the
+ * original rule — its agent must have a tool row with a matching model.
+ *
+ * @returns '' when usable, else a Chinese diagnostic for the model.
+ */
+export function agentArgProblem({
+  agent,
+  agentChoices = KNOWN_AGENTS,
+  model = '',
+  toolModels = new Map(),
+  allowUnlistedModel = false,
+} = {}) {
+  const allowedAgents = [...new Set([...agentChoices, ...KNOWN_AGENTS])]
+  if (!allowedAgents.includes(agent)) {
+    return `未知的 agent「${agent}」。可用：${allowedAgents.join(', ')}`
+  }
+  if (!model) return ''
+  if (allowUnlistedModel) return ''
+  const models = toolModels instanceof Map
+    ? toolModels
+    : new Map(Object.entries(toolModels ?? {}))
+  if (!models.has(agent)) {
+    return `该平台未配置模型：agent「${agent}」不在 tools 配置里，不能传 model。`
+      + '请到设置页「模型显示」或 profile 的 Config.tools 里配置模型后再试'
+  }
+  const allowed = models.get(agent) ?? []
+  if (allowed.length > 0 && !allowed.includes(model)) {
+    return `model "${model}" is not configured for agent "${agent}" (allowed: ${allowed.join(', ')})`
+  }
+  return ''
+}
+
+// ---------------------------------------------------------------------------
 // Plugin
 // ---------------------------------------------------------------------------
 
@@ -198,6 +255,53 @@ export async function apply(ctx, config = {}) {
     } catch (error) {
       logger?.warn?.(`[acpx-bridge] credential resolve failed: ${error?.message ?? error}`)
       return ''
+    }
+  }
+
+  /**
+   * Resolve the environment variables for one platform's page configuration.
+   *
+   * Precedence: the page's per-platform override wins over the registry default
+   * (effectivePlatform does that); the secret comes from the credential store
+   * reference for that platform. A platform with no stored key yields `{}` — an
+   * old install behaves exactly as before. Any failure is contained: the child
+   * process starts with no extra variables instead of failing the tool call.
+   *
+   * @returns `{ env, secrets }`; `secrets` feeds stdout/stderr redaction and is
+   *   never logged.
+   */
+  async function platformEnvForAgent(agentId) {
+    const empty = { env: {}, secrets: [] }
+    try {
+      const spec = getPlatform(agentId)
+      if (spec === undefined) return empty
+      const prefs = store.read()
+      const overrides = prefs.platforms && prefs.platforms[spec.id] ? prefs.platforms[spec.id] : {}
+      let secret = ''
+      const credentials = getCredentials()
+      if (credentials && typeof credentials.resolve === 'function') {
+        const ref = credentialRefFor(spec.id)
+        const resolved = await credentials.resolve(ref)
+        if (typeof resolved?.value === 'string') secret = resolved.value.trim()
+      }
+      const env = platformEnvFor({
+        id: spec.id,
+        overrides,
+        secret,
+        baseURL: overrides.baseURL || '',
+      })
+      const names = Object.keys(env)
+      if (names.length > 0) {
+        // Only variable NAMES and a mask: a value must never reach a log.
+        logger?.info?.(
+          `[acpx-bridge][平台凭据][注入] agent=${spec.id} 平台, vars=${names.join(',')} 变量名, `
+          + `secret=${secret ? maskKey(secret) : '-'} 掩码`,
+        )
+      }
+      return { env, secrets: secret ? [secret] : [] }
+    } catch (error) {
+      logger?.warn?.(`[acpx-bridge][平台凭据][注入] agent=${agentId} 平台, 解析失败: ${error?.message ?? error}`)
+      return empty
     }
   }
 
@@ -356,6 +460,37 @@ export async function apply(ctx, config = {}) {
   }
 
   /**
+   * One raw `/platforms` status batch: registry rows + preference overrides +
+   * credential presence. Contains no credential value by construction (the
+   * describe API returns presence/source/writability only).
+   */
+  async function platformStatus() {
+    const prefs = store.read()
+    const credentials = getCredentials()
+    const views = {}
+    for (const spec of PLATFORMS) {
+      const view = { configured: false, source: '', writable: true }
+      if (credentials && typeof credentials.describe === 'function') {
+        try {
+          const info = await credentials.describe(credentialRefFor(spec.id))
+          view.configured = info?.configured === true
+          view.source = typeof info?.source === 'string' ? info.source : ''
+          view.writable = info?.writable !== false
+        } catch (error) {
+          logger?.warn?.(
+            `[acpx-bridge][平台凭据][状态] describe ${spec.id} 平台失败: ${error?.message ?? error}`,
+          )
+        }
+      }
+      views[spec.id] = view
+    }
+    return buildPlatformsPayload({ prefs, credentials: views, env: process.env })
+  }
+
+  /** Set once the platform route exists; lets a prefs write invalidate its cache. */
+  let platformCacheInvalidator = null
+
+  /**
    * Tell the host's model catalogue to re-read the adapters, so the model
    * selector reflects a just-toggled model without a reload.
    * `llm/adapters-updated` is what this dsh build actually forwards to the
@@ -390,9 +525,10 @@ export async function apply(ctx, config = {}) {
     description:
       'Delegate a coding task to another AI coding agent through acpx (headless ACP client). ' +
       'Use this to parallelise work or hand a task to a specialised agent. ' +
-      `Configured agents: ${agentChoices.join(', ')}. ` +
+      `Available agents: ${[...new Set([...agentChoices, ...KNOWN_AGENTS])].join(', ')}. ` +
       `Agent → models: ${tools.map(tool => `${tool.name}=[${(tool.models ?? []).join(', ')}]`).join('; ') || 'none'}. ` +
       'Models may be switched off on the acpx-bridge settings page; a switched-off model is refused here. ' +
+      'When `model` is omitted, the platform\'s default model from the settings page (if any) is passed to acpx. ' +
       'Pass a self-contained task description — the child agent cannot see this conversation. ' +
       'For a throwaway run keep mode=exec; use mode=session with a `session` name to keep ' +
       'a persistent, resumable conversation scoped to the repo. ' +
@@ -405,13 +541,15 @@ export async function apply(ctx, config = {}) {
       },
       agent: {
         type: 'string',
-        enum: agentChoices,
-        description: `Configured command tool (acpx agent profile). Defaults to the settings-page default, else ${defaultAgent}.`,
+        description:
+          'acpx agent profile. Available: '
+          + [...new Set([...agentChoices, ...KNOWN_AGENTS])].join(', ')
+          + `. Defaults to the settings-page default, else ${defaultAgent}.`,
       },
       model: {
         type: 'string',
         enum: modelIds,
-        description: `Optional model id for this agent, passed to acpx as --model. Choices: ${modelIds.join(', ') || 'none'}.`,
+        description: `Optional model id for this agent, passed to acpx as --model and taking precedence over the settings page's default model. Choices: ${modelIds.join(', ') || 'none'}.`,
       },
       cwd: {
         type: 'string',
@@ -496,27 +634,44 @@ export async function apply(ctx, config = {}) {
         durationMs: 0,
       }
 
-      // A model switched off on the settings page is refused here: the tool's
-      // `enum` cannot be updated live, so execution is the enforcement point.
-      if (model) {
-        if (isModelDisabled(prefs, model)) {
-          return {
-            ...base,
-            ok: false,
-            diagnostic: `model "${model}" 已在 acpx-bridge 设置页停用（模型显示 → 开关）；请换用其它模型或在设置页重新启用`,
-            durationMs: Date.now() - started,
-          }
-        }
-        const allowed = (new Map(resolveConfig(config).tools.map(tool => [tool.name, tool.models ?? []]))).get(agent) ?? []
-        if (allowed.length && !allowed.includes(model)) {
-          return {
-            ...base,
-            ok: false,
-            diagnostic: `model "${model}" is not configured for agent "${agent}" (allowed: ${allowed.join(', ')})`,
-            durationMs: Date.now() - started,
-          }
+      // The settings page's per-platform default model applies when the caller
+      // passes no `model`; an explicit argument always wins. A switched-off
+      // model is refused here, whichever source named it: the tool's `enum`
+      // cannot be updated live, so execution is the enforcement point.
+      const platformPatch = prefs.platforms
+        && typeof prefs.platforms === 'object'
+        && prefs.platforms[agent]
+        ? prefs.platforms[agent]
+        : {}
+      const chosenModel = effectiveDelegateModel({
+        argModel: model,
+        platformModel: platformPatch.model,
+      })
+      const effectiveModel = chosenModel.model
+      const modelFromPlatform = chosenModel.source === 'platform'
+      if (effectiveModel && isModelDisabled(prefs, effectiveModel)) {
+        return {
+          ...base,
+          ok: false,
+          diagnostic: `${modelFromPlatform ? '设置页默认模型' : 'model'} "${effectiveModel}" 已在 acpx-bridge 设置页停用（模型显示 → 开关）；请换用其它模型或在设置页重新启用`,
+          durationMs: Date.now() - started,
         }
       }
+
+      const configuredModels = new Map(
+        resolveConfig(config).tools.map(tool => [tool.name, tool.models ?? []]),
+      )
+      const problem = agentArgProblem({
+        agent,
+        agentChoices,
+        model: effectiveModel,
+        toolModels: configuredModels,
+        allowUnlistedModel: modelFromPlatform,
+      })
+      if (problem) {
+        return { ...base, ok: false, diagnostic: problem, durationMs: Date.now() - started }
+      }
+      const platformEnv = await platformEnvForAgent(agent)
 
       // For session mode, best-effort create the named session first.
       if (mode === 'session' && session) {
@@ -525,6 +680,7 @@ export async function apply(ctx, config = {}) {
             timeout: Math.min(Number(timeoutMs), 30_000),
             signal: exec.signal,
             maxBuffer: 1024 * 1024,
+            env: { ...process.env, ...platformEnv.env },
           })
         } catch (error) {
           // Session may already exist — the send below still works.
@@ -534,7 +690,7 @@ export async function apply(ctx, config = {}) {
 
       let argv
       try {
-        argv = buildAcpxArgs({ agent, task, cwd, mode, session, approve, format, model })
+        argv = buildAcpxArgs({ agent, task, cwd, mode, session, approve, format, model: effectiveModel })
       } catch (err) {
         return {
           ...base,
@@ -551,14 +707,14 @@ export async function apply(ctx, config = {}) {
           timeout: Number(timeoutMs),
           signal: exec.signal,
           maxBuffer: 8 * 1024 * 1024,
-          env: { ...process.env },
+          env: { ...process.env, ...platformEnv.env },
         })
         return {
           ...base,
           ok: true,
           exitCode: 0,
-          stdout: truncateForStore(stdout),
-          stderr: truncateForStore(stderr),
+          stdout: truncateForStore(redactSecretsList(stdout, platformEnv.secrets)),
+          stderr: truncateForStore(redactSecretsList(stderr, platformEnv.secrets)),
           durationMs: Date.now() - started,
         }
       } catch (err) {
@@ -579,9 +735,9 @@ export async function apply(ctx, config = {}) {
           ...base,
           ok: false,
           exitCode: err?.code ?? -1,
-          stdout: truncateForStore(err?.stdout || ''),
-          stderr: truncateForStore(err?.stderr || err?.message || ''),
-          diagnostic,
+          stdout: truncateForStore(redactSecretsList(err?.stdout || '', platformEnv.secrets)),
+          stderr: truncateForStore(redactSecretsList(err?.stderr || err?.message || '', platformEnv.secrets)),
+          diagnostic: redactSecretsList(diagnostic, platformEnv.secrets),
           durationMs: Date.now() - started,
         }
       }
@@ -698,7 +854,10 @@ export async function apply(ctx, config = {}) {
       snapshot,
       verify: verifyCurrentConnection,
       acpxCheck: acpxStatus,
-      onPrefsChanged: () => announceModels(),
+      onPrefsChanged: () => {
+        announceModels()
+        platformCacheInvalidator?.()
+      },
       logger,
     })
     for (const route of handlers.routes) {
@@ -721,8 +880,26 @@ export async function apply(ctx, config = {}) {
       onChanged: invalidateAgents,
       logger,
       secretsFor: spec => readAgentSecrets(spec, { logger }),
+      platformEnvFor: specId => platformEnvForAgent(specId),
     })
     for (const route of agentHandlers.routes) {
+      connCtx.effect(
+        () => connCtx.connection.fetch.register({
+          path: route.path,
+          methods: [...route.methods],
+          requestBody: route.requestBody,
+          fetch: route.fetch,
+        }),
+        `dsh-acpx-bridge: ${route.path} Fetch route`,
+      )
+    }
+
+    // The 「平台凭据」 surface: one GET route, 10s cache, invalidated by a
+    // successful preference write (a credential write goes through the client
+    // remote and re-fetches with ?force=1).
+    const platformHandlers = createPlatformHandlers({ status: platformStatus, logger })
+    platformCacheInvalidator = platformHandlers.invalidate
+    for (const route of platformHandlers.routes) {
       connCtx.effect(
         () => connCtx.connection.fetch.register({
           path: route.path,

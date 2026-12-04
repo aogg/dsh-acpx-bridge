@@ -42,6 +42,7 @@ import { accessSync, constants as fsConstants } from 'node:fs'
 import { delimiter, isAbsolute, join } from 'node:path'
 import { promisify } from 'node:util'
 import { DEFAULT_BASE_URL } from './config.js'
+import { validatePlatformsPatch } from './platforms.js'
 import {
   disabledModelSet,
   isPlaceholderModel,
@@ -534,6 +535,13 @@ export function createApiHandlers({
     if (gate !== null) return gate
     const body = await readRequestJson(request)
     if (!body.ok) return errorResponse(body.status, body.code, body.message)
+    // A malformed `platforms` patch is REFUSED (400) instead of silently
+    // dropped, so the page can roll its optimistic edit back. Reads stay
+    // lenient; this is the write boundary.
+    if ('platforms' in body.value) {
+      const verdict = validatePlatformsPatch(body.value.platforms)
+      if (!verdict.ok) return errorResponse(verdict.status, 'invalid-platforms', verdict.message)
+    }
     // `{ reset: true }` is a control flag, not a stored field: it discards the
     // document back to defaults (the page's two-step reset button).
     const wantsReset = body.value.reset === true

@@ -114,8 +114,11 @@ function httpError(status, text) {
 export async function requestChatCompletion(options, connection) {
   const { baseURL, apiKey } = connection
   if (!apiKey) {
+    const model = typeof options.model === 'string' && options.model ? options.model : '当前模型'
     throw new LlmError(
-      'acpx-bridge: no API key; set ACPX_BRIDGE_API_KEY (or config.apiKey via cordis)',
+      `模型「${model}」还没有配置好：缺少调用模型服务的密钥。\n`
+      + '请打开左下角「设置」→「acpx-bridge」→「授权：模型端点」，填入密钥并保存。保存后直接重试，不需要重启。\n'
+      + '也可以设置环境变量 ACPX_BRIDGE_API_KEY 后重启 dsh。',
       'MISSING_CREDENTIAL',
     )
   }

@@ -4,7 +4,7 @@
  * Two surfaces, both registered through `ctx.slots`:
  *
  *   1. `settings.section` (id `acpx-bridge`, order 25) — the full settings page
- *      in the bottom-left Settings panel: six groups, only the first fixed.
+ *      in the bottom-left Settings panel: seven groups, only the first fixed.
  *   2. `plugins.item` — the short summary card required by the project's plugin
  *      conventions, shown on the Plugins page; it points at the settings page.
  *
@@ -50,11 +50,18 @@ window.__ModuleLoader__.load({ id: 'dsh-acpx-bridge', factory: require => {
   const GROUP_DEFAULTS = Object.freeze({
     overview: true,
     auth: true,
+    platforms: true,
     models: true,
     agents: false,
     defaults: false,
     diagnostics: false,
   })
+
+  /** The twelve platforms rendered flat in the 「平台凭据」 group. */
+  const MAIN_PLATFORM_IDS = Object.freeze([
+    'claude', 'codex', 'gemini', 'grok-build', 'cursor', 'copilot',
+    'opencode', 'qwen', 'kimi', 'trae', 'codebuddy', 'deepseek-harness',
+  ])
 
   /** Static login hint per acpx agent (login itself always happens in its CLI). */
   const LOGIN_COMMANDS = Object.freeze({
@@ -199,6 +206,41 @@ window.__ModuleLoader__.load({ id: 'dsh-acpx-bridge', factory: require => {
     switchLabel: '启用该模型',
     probeOk: '已检测',
     noModels: '（没有配置模型）',
+    // --- 平台凭据（12 个主平台 + 全部平台） ---
+    platforms: '平台凭据',
+    platformsHint: '页面配了用页面，没配读该平台环境变量，再没有交给 CLI 登录。',
+    platformSourcePage: '页面',
+    platformSourceEnv: '环境变量',
+    platformSourceCli: '仅登录',
+    platformSourceNone: '未配置',
+    platformSourceUnsupported: '不支持',
+    platformSummary: '平台凭据',
+    platformKey: '平台密钥',
+    platformKeyPlaceholder: '输入密钥（保存后清空，不回显）',
+    platformKeyReadonly: '当前密钥来自环境变量或配置，不受本页管理；要在这里写入请先移除该来源。',
+    platformEnvName: '环境变量名',
+    platformEnvNamePlaceholder: '例如 ANTHROPIC_API_KEY',
+    platformAuthMethod: '认证方法名',
+    platformAuthMethodPlaceholder: '例如 xai.api_key → 注入 ACPX_AUTH_XAI_API_KEY',
+    platformAuthDerived: 'ACPX_AUTH_* 由认证方法名自动推导',
+    platformAdvanced: '高级',
+    platformBaseURLEnv: '服务地址变量名',
+    platformBaseURL: '服务地址',
+    platformModel: '默认模型',
+    platformLogin: '登录命令',
+    platformExisting: '请用「命令工具授权」组里的密钥表单。',
+    platformShowAll: '显示全部平台',
+    platformShowLess: '收起其余平台',
+    platformSave: '保存',
+    platformClear: '清除',
+    platformSaveFailed: '保存失败，已回滚',
+    platformInvalidEnv: '环境变量名必须是 POSIX 变量名（字母/数字/下划线，不能以数字开头）',
+    platformInvalidAuth: '认证方法名只能包含字母、数字、点、下划线和短横线',
+    platformInvalidBaseURL: '服务地址必须是 http(s) 地址',
+    platformInvalidModel: '默认模型最长 200 字符',
+    platformConfigured: '已配置',
+    platformNotConfigured: '未配置',
+    platformTestUnsupported: '该平台在本机不可用，无法测试',
     // --- 命令工具授权（7 个平台） ---
     agentAuth: '命令工具授权',
     authorizedCount: '已授权',
@@ -375,6 +417,41 @@ window.__ModuleLoader__.load({ id: 'dsh-acpx-bridge', factory: require => {
     switchLabel: 'Enable this model',
     probeOk: 'detected',
     noModels: '(no models configured)',
+    // --- platform credentials (12 main + all) ---
+    platforms: 'Platform credentials',
+    platformsHint: 'Page value first, then the platform environment variable, then whatever the CLI login provides.',
+    platformSourcePage: 'page',
+    platformSourceEnv: 'env',
+    platformSourceCli: 'CLI login only',
+    platformSourceNone: 'not configured',
+    platformSourceUnsupported: 'unsupported',
+    platformSummary: 'Platform credentials',
+    platformKey: 'Platform key',
+    platformKeyPlaceholder: 'Enter a key (cleared after save, never echoed)',
+    platformKeyReadonly: 'This key comes from the environment/config and is not managed here; remove that source before writing here.',
+    platformEnvName: 'Environment variable',
+    platformEnvNamePlaceholder: 'e.g. ANTHROPIC_API_KEY',
+    platformAuthMethod: 'Auth method id',
+    platformAuthMethodPlaceholder: 'e.g. xai.api_key → injects ACPX_AUTH_XAI_API_KEY',
+    platformAuthDerived: 'ACPX_AUTH_* is derived from the auth method id',
+    platformAdvanced: 'Advanced',
+    platformBaseURLEnv: 'Service-address variable',
+    platformBaseURL: 'Service address',
+    platformModel: 'Default model',
+    platformLogin: 'Login command',
+    platformExisting: 'Use the key form in the Command tool authorization group.',
+    platformShowAll: 'Show all platforms',
+    platformShowLess: 'Hide the rest',
+    platformSave: 'Save',
+    platformClear: 'Clear',
+    platformSaveFailed: 'Save failed and was rolled back',
+    platformInvalidEnv: 'The environment variable must be a POSIX name (letters/digits/underscore, not starting with a digit)',
+    platformInvalidAuth: 'The auth method id may contain letters, digits, dots, underscores and dashes only',
+    platformInvalidBaseURL: 'The service address must be an http(s) URL',
+    platformInvalidModel: 'The default model is at most 200 characters',
+    platformConfigured: 'Configured',
+    platformNotConfigured: 'Not configured',
+    platformTestUnsupported: 'This platform cannot run on this machine, so it cannot be tested',
     // --- command-tool authorization (7 platforms) ---
     agentAuth: 'Command tool authorization',
     authorizedCount: 'authorized',
@@ -653,11 +730,15 @@ window.__ModuleLoader__.load({ id: 'dsh-acpx-bridge', factory: require => {
       // The seven-platform authorization probe has its own lifecycle: it is
       // slower than /state and must never block the page.
       agents: { phase: 'idle', data: null, error: '', probedAt: 0 },
+      // The 「平台凭据」 status batch (GET /platforms), same idea: independent
+      // phase so a slow credential description never delays the page.
+      platforms: { phase: 'idle', data: null, error: '', counts: null, fetchedAt: 0 },
     }
     const listeners = new Set()
     let noticeTimer = null
     let loadToken = 0
     let agentsToken = 0
+    let platformsToken = 0
 
     const publish = () => {
       for (const listener of listeners) listener()
@@ -722,7 +803,8 @@ window.__ModuleLoader__.load({ id: 'dsh-acpx-bridge', factory: require => {
       return remote && remote.credentials ? remote.credentials : null
     }
 
-    async function writeKey(value) {
+    /** Write one credential reference through the official client remote. */
+    async function writeCredential(ref, value) {
       const api = credentialsApi()
       if (!api) {
         set({ error: '当前部署没有提供凭据服务（credentials）' })
@@ -730,9 +812,10 @@ window.__ModuleLoader__.load({ id: 'dsh-acpx-bridge', factory: require => {
       }
       set({ busy: 'key' })
       try {
-        const result = await api.set(CREDENTIAL_REF, value)
+        const result = await api.set(ref, value)
         if (!result || result.ok !== true) throw remoteError(result)
         await load({ quiet: true })
+        await loadPlatforms({ force: true, quiet: true })
         set({ busy: '' })
         flash('keySaved')
         return true
@@ -742,7 +825,8 @@ window.__ModuleLoader__.load({ id: 'dsh-acpx-bridge', factory: require => {
       }
     }
 
-    async function clearKey() {
+    /** Remove one credential reference. */
+    async function clearCredential(ref) {
       const api = credentialsApi()
       if (!api) {
         set({ error: '当前部署没有提供凭据服务（credentials）' })
@@ -750,15 +834,86 @@ window.__ModuleLoader__.load({ id: 'dsh-acpx-bridge', factory: require => {
       }
       set({ busy: 'key' })
       try {
-        const result = await api.unset(CREDENTIAL_REF)
+        const result = await api.unset(ref)
         if (!result || result.ok !== true) throw remoteError(result)
         await load({ quiet: true })
+        await loadPlatforms({ force: true, quiet: true })
         set({ busy: '' })
         flash('keyCleared')
         return true
       } catch (error) {
         set({ busy: '', error: errorText(error) })
         return false
+      }
+    }
+
+    async function writeKey(value) {
+      return writeCredential(CREDENTIAL_REF, value)
+    }
+
+    async function clearKey() {
+      return clearCredential(CREDENTIAL_REF)
+    }
+
+    /**
+     * Load `GET /platforms` into its own slice. `force=1` bypasses the host's
+     * 10s cache (used after a credential write, which the plugin cannot see).
+     */
+    async function loadPlatforms({ force = false, quiet = false } = {}) {
+      const token = ++platformsToken
+      if (!quiet) {
+        set({
+          platforms: Object.assign({}, snapshot.platforms, {
+            phase: snapshot.platforms.data ? 'ready' : 'loading',
+            error: '',
+          }),
+        })
+      }
+      try {
+        const payload = await fetchJson(`/platforms${force ? '?force=1' : ''}`)
+        if (token !== platformsToken) return null
+        set({
+          platforms: {
+            phase: 'ready',
+            data: payload.platforms || [],
+            counts: payload.counts || null,
+            error: '',
+            fetchedAt: Date.now(),
+          },
+        })
+        return payload
+      } catch (error) {
+        if (token !== platformsToken) return null
+        set({
+          platforms: Object.assign({}, snapshot.platforms, {
+            phase: snapshot.platforms.data ? 'ready' : 'error',
+            error: errorText(error),
+          }),
+        })
+        return null
+      }
+    }
+
+    /**
+     * Save one platform's non-secret fields (blur save). Fields merge per field
+     * on the host; a refusal rolls the caller's local value back and returns
+     * the message for the card.
+     * @returns `{ ok, error }`.
+     */
+    async function savePlatformFields(id, fields) {
+      set({ busy: `platform:${id}` })
+      try {
+        const payload = await fetchJson('/prefs', {
+          method: 'POST',
+          body: JSON.stringify({ platforms: { [id]: fields } }),
+        })
+        applyWrite(payload)
+        await loadPlatforms({ force: true, quiet: true })
+        flash('saved')
+        return { ok: true, error: '' }
+      } catch (error) {
+        set({ busy: '' })
+        return { ok: false, error: errorText(error) }
       }
     }
 
@@ -941,6 +1096,10 @@ window.__ModuleLoader__.load({ id: 'dsh-acpx-bridge', factory: require => {
       savePrefs,
       writeKey,
       clearKey,
+      writeCredential,
+      clearCredential,
+      loadPlatforms,
+      savePlatformFields,
       runVerify,
       redetectAcpx,
       flash,
@@ -973,10 +1132,12 @@ window.__ModuleLoader__.load({ id: 'dsh-acpx-bridge', factory: require => {
       // The authorization probe is slower (up to 8s per platform, 30s cache on
       // the host); it must never delay /state, so it runs beside it.
       store.loadAgents({ quiet: true })
+      store.loadPlatforms({ quiet: true })
       const onVisibility = () => {
         if (document.visibilityState === 'visible') {
           store.load({ quiet: true })
           store.loadAgents({ quiet: true })
+          store.loadPlatforms({ quiet: true })
         }
       }
       document.addEventListener('visibilitychange', onVisibility)
@@ -1112,7 +1273,7 @@ window.__ModuleLoader__.load({ id: 'dsh-acpx-bridge', factory: require => {
   // Groups
   // -------------------------------------------------------------------------
 
-  function OverviewBody({ t, state }) {
+  function OverviewBody({ t, state, snapshot }) {
     const acpx = state.acpx || {}
     const credential = state.credential || {}
     const counts = state.counts || { total: 0, enabled: 0 }
@@ -1125,6 +1286,14 @@ window.__ModuleLoader__.load({ id: 'dsh-acpx-bridge', factory: require => {
         h(P.StateDot, { state: credential.configured ? 'done' : 'warning', size: 8 }),
         h('span', null, credential.configured ? t('configured') : t('unconfigured')),
         h('span', { style: S.hint }, `${t('credentialRef')} ${credential.ref || CREDENTIAL_REF}`),
+      ),
+      h(Row, { label: t('platforms') },
+        snapshot.platforms && snapshot.platforms.counts
+          ? h('span', null,
+            `${t('platformSourcePage')} ${snapshot.platforms.counts.page ?? 0} / `
+            + `${t('platformSourceEnv')} ${snapshot.platforms.counts.env ?? 0} / `
+            + `${t('platformSourceCli')} ${snapshot.platforms.counts.cli ?? 0}`)
+          : h('span', { style: S.hint }, t('loading')),
       ),
       h(Row, { label: t('modelCount') },
         h('span', null, `${t('enabled')} ${counts.enabled ?? 0} / ${t('total')} ${counts.total ?? 0}`),
@@ -1275,6 +1444,303 @@ window.__ModuleLoader__.load({ id: 'dsh-acpx-bridge', factory: require => {
     const head = `${t('testFailed')}${result.status ? ` · ${t('status')} HTTP ${result.status}` : ''}`
     return h('span', { style: Object.assign({}, S.muted, { color: T.danger }) },
       `${head}${result.error ? ` · ${result.error}` : ''}`,
+    )
+  }
+
+  // -------------------------------------------------------------------------
+  // 平台凭据：12 个主平台平铺，其余折叠；密钥走凭据库，其它字段失焦保存
+  // -------------------------------------------------------------------------
+
+  /** Badge text for one platform row (page vocabulary, not a raw enum). */
+  function platformSourceLabel(t, platform) {
+    if (platform && platform.supported === false) return t('platformSourceUnsupported')
+    const source = platform && platform.source
+    if (source === 'page') return t('platformSourcePage')
+    if (source === 'env') return t('platformSourceEnv')
+    if (source === 'cli') return t('platformSourceCli')
+    return t('platformSourceNone')
+  }
+
+  function platformSourceTone(platform) {
+    if (platform && platform.supported === false) return 'danger'
+    if (platform && platform.source === 'page') return 'success'
+    if (platform && platform.source === 'env') return 'info'
+    if (platform && platform.source === 'cli') return 'neutral'
+    return 'warning'
+  }
+
+  /** One platform card: key (or pointer/login), env names, advanced, test. */
+  function PlatformCard({ t, platform, store }) {
+    const effective = platform.effective || {}
+    const [keyText, setKeyText] = React.useState('')
+    const [keyBusy, setKeyBusy] = React.useState(false)
+    const [keyError, setKeyError] = React.useState('')
+    const [envName, setEnvName] = React.useState(effective.envName || '')
+    const [authMethodId, setAuthMethodId] = React.useState(effective.authMethodId || '')
+    const [baseURLEnv, setBaseURLEnv] = React.useState(effective.baseURLEnv || '')
+    const [baseURL, setBaseURL] = React.useState(effective.baseURL || '')
+    const [model, setModel] = React.useState(effective.model || '')
+    const [advanced, setAdvanced] = React.useState(false)
+    const [cardError, setCardError] = React.useState('')
+    const [test, setTest] = React.useState(null)
+    const testing = test && test.phase === 'testing'
+    const readOnly = platform.credential && platform.credential.writable === false
+
+    // The server echoes the effective table after every save; keep the inputs in
+    // sync without clobbering what the user is currently typing in another field.
+    React.useEffect(() => {
+      setEnvName(effective.envName || '')
+      setAuthMethodId(effective.authMethodId || '')
+      setBaseURLEnv(effective.baseURLEnv || '')
+      setBaseURL(effective.baseURL || '')
+      setModel(effective.model || '')
+    }, [platform.id, effective.envName, effective.authMethodId, effective.baseURLEnv, effective.baseURL, effective.model])
+
+    function fieldError(field, value) {
+      if (!value) return ''
+      if (field === 'envName' || field === 'baseURLEnv') {
+        return /^[A-Za-z_][A-Za-z0-9_]*$/.test(value) ? '' : t('platformInvalidEnv')
+      }
+      if (field === 'authMethodId') {
+        return /^[A-Za-z0-9._-]+$/.test(value) ? '' : t('platformInvalidAuth')
+      }
+      if (field === 'baseURL') return isValidEndpoint(value) ? '' : t('platformInvalidBaseURL')
+      if (field === 'model') return value.length <= 200 ? '' : t('platformInvalidModel')
+      return ''
+    }
+
+    async function commitField(field, rawValue, previous, setValue) {
+      const value = String(rawValue == null ? '' : rawValue).trim()
+      if (value === String(previous || '')) return
+      const invalid = fieldError(field, value)
+      if (invalid) {
+        setValue(previous || '')
+        setCardError(invalid)
+        return
+      }
+      setCardError('')
+      const result = await store.savePlatformFields(platform.id, { [field]: value })
+      if (!result.ok) {
+        setValue(previous || '')
+        setCardError(`${t('platformSaveFailed')}：${result.error}`)
+      }
+    }
+
+    async function saveKey() {
+      const value = keyText.trim()
+      if (!value) {
+        setKeyError(t('keyRequired'))
+        return
+      }
+      setKeyError('')
+      setCardError('')
+      setKeyBusy(true)
+      const ok = await store.writeCredential(platform.keyRef, value)
+      setKeyBusy(false)
+      if (ok) setKeyText('')
+      else setKeyError(t('saveFailed'))
+    }
+
+    async function clearKey() {
+      setKeyError('')
+      setKeyBusy(true)
+      const ok = await store.clearCredential(platform.keyRef)
+      setKeyBusy(false)
+      if (!ok) setKeyError(t('saveFailed'))
+    }
+
+    async function runTest() {
+      if (!window.confirm(t('testConfirm'))) return
+      setTest({ phase: 'testing' })
+      const result = await store.agentTest(platform.id)
+      setTest({ phase: 'done', result })
+    }
+
+    const keyForm = platform.keyForm || 'none'
+    const canKey = keyForm === 'page'
+    const pointer = keyForm === 'existing'
+
+    function inputField({ field, label, value, setValue, placeholder, previous }) {
+      return h('div', { style: S.inline, key: field },
+        h('span', { style: S.hint }, label),
+        h(P.Input, {
+          type: 'text',
+          value,
+          placeholder: placeholder || '',
+          style: { width: 260 },
+          onChange: event => setValue(event.target.value),
+          onBlur: () => commitField(field, value, previous, setValue),
+          onKeyDown: event => {
+            if (event.key === 'Enter') commitField(field, value, previous, setValue)
+          },
+        }),
+      )
+    }
+
+    return h('div', { style: S.agent },
+      h('div', { style: Object.assign({}, S.agentHead, { cursor: 'default', flexWrap: 'wrap' }) },
+        h('span', { style: { fontWeight: 500 } }, platform.name),
+        h('span', { style: S.muted }, platform.id),
+        h(P.Tag, { tone: platformSourceTone(platform) }, platformSourceLabel(t, platform)),
+        platform.credential && platform.credential.configured
+          ? h(P.StateDot, { state: 'done', size: 8 })
+          : null,
+        h('span', { style: { flex: '1 1 auto' } }),
+        platform.supported === false
+          ? h('span', { style: S.hint }, t('platformTestUnsupported'))
+          : h(P.Button, {
+            size: 'sm',
+            variant: 'ghost',
+            disabled: testing,
+            onClick: runTest,
+          }, testing ? t('testRunning') : t('actionTest')),
+      ),
+      platform.note ? h('div', {
+        style: { padding: '0 10px 8px 30px', color: T.fg3, fontSize: 12, wordBreak: 'break-word' },
+      }, platform.note) : null,
+      platform.login
+        ? h('div', { style: { padding: '0 10px 8px 30px' } },
+          h('span', { style: S.hint }, `${t('platformLogin')}：`),
+          h(CopyCommand, { t, command: platform.login }),
+        )
+        : null,
+      canKey
+        ? h('div', { style: { padding: '0 10px 10px 30px', display: 'flex', flexDirection: 'column', gap: 8 } },
+          h('div', { style: S.inline },
+            h('span', { style: S.hint }, t('platformKey')),
+            h(P.Input, {
+              type: 'password',
+              autoComplete: 'new-password',
+              value: keyText,
+              placeholder: t('platformKeyPlaceholder'),
+              disabled: readOnly || keyBusy,
+              style: { width: 260 },
+              onChange: event => setKeyText(event.target.value),
+              onKeyDown: event => {
+                if (event.key === 'Enter') saveKey()
+              },
+            }),
+            h(P.Button, {
+              size: 'sm',
+              variant: 'primary',
+              disabled: readOnly || keyBusy || keyText.trim() === '',
+              onClick: saveKey,
+            }, keyBusy ? t('saving') : t('platformSave')),
+            platform.credential && platform.credential.configured
+              ? h(P.Button, {
+                size: 'sm',
+                variant: 'ghost',
+                disabled: readOnly || keyBusy,
+                onClick: clearKey,
+              }, t('platformClear'))
+              : h('span', { style: S.hint }, t('platformNotConfigured')),
+          ),
+          keyError ? h('div', { style: Object.assign({}, S.hint, { color: T.danger }) }, keyError) : null,
+          readOnly ? h('div', { style: S.hint }, t('platformKeyReadonly')) : null,
+          h('div', { style: S.hint }, `${t('credentialRef')}：${platform.keyRef}`),
+          inputField({
+            field: 'envName',
+            label: t('platformEnvName'),
+            value: envName,
+            setValue: setEnvName,
+            placeholder: t('platformEnvNamePlaceholder'),
+            previous: effective.envName,
+          }),
+          inputField({
+            field: 'authMethodId',
+            label: t('platformAuthMethod'),
+            value: authMethodId,
+            setValue: setAuthMethodId,
+            placeholder: t('platformAuthMethodPlaceholder'),
+            previous: effective.authMethodId,
+          }),
+          h(P.Button, {
+            size: 'sm',
+            variant: 'ghost',
+            onClick: () => setAdvanced(value => !value),
+          }, advanced ? t('actionLess') : t('platformAdvanced')),
+          advanced
+            ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: 4 } },
+              inputField({
+                field: 'baseURLEnv',
+                label: t('platformBaseURLEnv'),
+                value: baseURLEnv,
+                setValue: setBaseURLEnv,
+                placeholder: 'ANTHROPIC_BASE_URL',
+                previous: effective.baseURLEnv,
+              }),
+              inputField({
+                field: 'baseURL',
+                label: t('platformBaseURL'),
+                value: baseURL,
+                setValue: setBaseURL,
+                placeholder: 'https://…',
+                previous: effective.baseURL,
+              }),
+              inputField({
+                field: 'model',
+                label: t('platformModel'),
+                value: model,
+                setValue: setModel,
+                placeholder: '',
+                previous: effective.model,
+              }),
+              h('div', { style: S.hint }, t('platformAuthDerived')),
+            )
+            : null,
+          cardError ? h('div', { style: Object.assign({}, S.hint, { color: T.danger }) }, cardError) : null,
+        )
+        : pointer
+          ? h('div', { style: { padding: '0 10px 10px 30px' } },
+            h(Notice, null, t('platformExisting')),
+            h('div', { style: S.hint }, `${t('credentialRef')}：${platform.keyRef}`),
+          )
+          : null,
+      test && test.phase === 'done' && test.result
+        ? h(TestResult, { t, agent: platform, result: test.result })
+        : null,
+    )
+  }
+
+  function PlatformsBody({ t, snapshot, store }) {
+    const slice = snapshot.platforms || { phase: 'idle', data: null, error: '' }
+    const rows = Array.isArray(slice.data) ? slice.data : []
+    const counts = slice.counts || { page: 0, env: 0, cli: 0, none: 0 }
+    const [showAll, setShowAll] = React.useState(false)
+    const main = rows.filter(row => MAIN_PLATFORM_IDS.includes(row.id))
+    const rest = rows.filter(row => !MAIN_PLATFORM_IDS.includes(row.id))
+    const busy = snapshot.busy || ''
+
+    return h(React.Fragment, null,
+      h('div', { style: Object.assign({}, S.inline, { justifyContent: 'space-between' }) },
+        h('span', { style: S.muted },
+          `${t('platformSourcePage')} ${counts.page ?? 0} / ${t('platformSourceEnv')} ${counts.env ?? 0} / ${t('platformSourceCli')} ${counts.cli ?? 0}`),
+        h(P.Button, {
+          size: 'sm',
+          variant: 'outline',
+          disabled: slice.phase === 'loading' || busy === 'platforms',
+          onClick: () => store.loadPlatforms({ force: true }),
+        }, t('redetect')),
+      ),
+      h(Notice, null, t('platformsHint')),
+      slice.error
+        ? h(Notice, { tone: 'error' }, `${t('saveFailed')}：${slice.error}`)
+        : null,
+      rows.length === 0
+        ? h('div', { style: S.muted }, slice.phase === 'loading' || slice.phase === 'idle' ? t('loading') : t('agentsEmpty'))
+        : h('div', { style: { display: 'flex', flexDirection: 'column', gap: 8 } },
+          main.map(platform => h(PlatformCard, { key: platform.id, t, platform, store })),
+          rest.length > 0
+            ? h(P.Button, {
+              size: 'sm',
+              variant: 'ghost',
+              onClick: () => setShowAll(value => !value),
+            }, showAll ? t('platformShowLess') : `${t('platformShowAll')}（${rest.length}）`)
+            : null,
+          showAll
+            ? rest.map(platform => h(PlatformCard, { key: platform.id, t, platform, store }))
+            : null,
+        ),
     )
   }
 
@@ -2345,7 +2811,7 @@ window.__ModuleLoader__.load({ id: 'dsh-acpx-bridge', factory: require => {
         onToggle: () => {},
       },
         h('div', { style: S.inline }, h(StatusTag, { t, state: data })),
-        h(OverviewBody, { t, state: data }),
+        h(OverviewBody, { t, state: data, snapshot }),
       ),
       h(Section, {
         id: 'auth',
@@ -2354,6 +2820,16 @@ window.__ModuleLoader__.load({ id: 'dsh-acpx-bridge', factory: require => {
         collapsible: true,
         onToggle: () => groups.toggle('auth'),
       }, h(AuthBody, { t, state: data, store, snapshot })),
+      h(Section, {
+        id: 'platforms',
+        title: t('platforms'),
+        meta: snapshot.platforms && snapshot.platforms.counts
+          ? `${t('platformSourcePage')} ${snapshot.platforms.counts.page ?? 0}`
+          : '',
+        open: groups.isOpen('platforms'),
+        collapsible: true,
+        onToggle: () => groups.toggle('platforms'),
+      }, h(PlatformsBody, { t, snapshot, store })),
       h(Section, {
         id: 'models',
         title: t('models'),

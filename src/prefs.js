@@ -16,9 +16,10 @@ import { chmod, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { randomUUID } from 'node:crypto'
 import { dirname, join } from 'node:path'
 import { displayNameForModel } from './config.js'
+import { mergePlatforms, sanitizePlatforms } from './platforms.js'
 
 /** On-disk document version. An unknown version resets to defaults. */
-export const PREF_VERSION = 1
+export const PREF_VERSION = 2
 
 /** Bounds for the delegate timeout: 1 minute .. 1 hour. */
 export const TIMEOUT_MIN_MS = 60_000
@@ -40,11 +41,15 @@ const MAX_BASE_URL_LENGTH = 2048
 const DIR_MODE = 0o700
 const FILE_MODE = 0o600
 
+/** On-disk versions this build can read (v1 is migrated in memory). */
+export const PREF_READABLE_VERSIONS = Object.freeze([1, 2])
+
 /** The document a fresh install starts from (also the [reset] target). */
 export const DEFAULT_PREFS = Object.freeze({
   version: PREF_VERSION,
   disabledModels: Object.freeze([]),
   displayNames: Object.freeze({}),
+  platforms: Object.freeze({}),
   baseURLOverride: '',
   defaults: Object.freeze({
     agent: '',
@@ -176,15 +181,31 @@ function defaultDefaults() {
  * discards the whole document.
  */
 export function sanitizePrefs(raw) {
-  if (!isRecord(raw)) return { ...DEFAULT_PREFS, disabledModels: [], displayNames: {}, defaults: defaultDefaults() }
-  if (raw.version !== PREF_VERSION) {
-    return { ...DEFAULT_PREFS, disabledModels: [], displayNames: {}, defaults: defaultDefaults() }
+  if (!isRecord(raw)) {
+    return {
+      ...DEFAULT_PREFS,
+      disabledModels: [],
+      displayNames: {},
+      platforms: {},
+      defaults: defaultDefaults(),
+    }
+  }
+  if (!PREF_READABLE_VERSIONS.includes(raw.version)) {
+    return {
+      ...DEFAULT_PREFS,
+      disabledModels: [],
+      displayNames: {},
+      platforms: {},
+      defaults: defaultDefaults(),
+    }
   }
   const defaults = { ...defaultDefaults(), ...pickDefaults(raw.defaults) }
   return {
     version: PREF_VERSION,
     disabledModels: sanitizeDisabledModels(raw.disabledModels),
     displayNames: sanitizeDisplayNames(raw.displayNames),
+    // A version-1 document never wrote platform overrides: start from {}.
+    platforms: raw.version === 1 ? {} : sanitizePlatforms(raw.platforms),
     baseURLOverride: sanitizeBaseURL(raw.baseURLOverride),
     defaults,
     updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : '',
@@ -195,15 +216,17 @@ export function sanitizePrefs(raw) {
  * Apply a partial patch over the current document.
  *
  * Top-level keys are replaced wholesale when the patch names them;
- * `defaults` is the exception — it merges key by key so a timeout edit never
- * resets the other delegate defaults.
+ * `defaults` and `platforms` are the exceptions — `defaults` merges key by key,
+ * and `platforms` merges per platform and per field (`null` deletes one
+ * platform's overrides).
  */
 export function mergePrefs(current, patch) {
   const base = sanitizePrefs(current)
   if (!isRecord(patch)) return base
-  const next = { ...base, defaults: { ...base.defaults } }
+  const next = { ...base, defaults: { ...base.defaults }, platforms: { ...base.platforms } }
   if ('disabledModels' in patch) next.disabledModels = sanitizeDisabledModels(patch.disabledModels)
   if ('displayNames' in patch) next.displayNames = sanitizeDisplayNames(patch.displayNames)
+  if ('platforms' in patch) next.platforms = mergePlatforms(base.platforms, patch.platforms)
   if ('baseURLOverride' in patch) next.baseURLOverride = sanitizeBaseURL(patch.baseURLOverride)
   if ('defaults' in patch && isRecord(patch.defaults)) {
     next.defaults = { ...base.defaults, ...pickDefaults(patch.defaults) }
@@ -297,7 +320,13 @@ export class PrefsStore {
     this.file = file
     this.logger = logger
     this.now = now
-    this.current = { ...DEFAULT_PREFS, disabledModels: [], displayNames: {}, defaults: defaultDefaults() }
+    this.current = {
+      ...DEFAULT_PREFS,
+      disabledModels: [],
+      displayNames: {},
+      platforms: {},
+      defaults: defaultDefaults(),
+    }
     this.queue = Promise.resolve()
     this.loaded = false
   }

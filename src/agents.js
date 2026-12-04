@@ -613,16 +613,26 @@ export function actionsFor(spec, probe) {
  * @param argv - full command line, argv[0] is the file.
  * @param options.timeoutMs - kill after this long.
  * @param options.maxBuffer - stdout/stderr cap.
+ * @param options.env - extra environment variables layered over `process.env`
+ *   (used by the platform-credential test call; probes pass nothing).
  * @returns `{ code, signal, stdout, stderr, timedOut, notFound, error }`.
  */
-export async function defaultRun(argv, { timeoutMs = PROBE_TIMEOUT_MS, maxBuffer = PROBE_MAX_BUFFER } = {}) {
+export async function defaultRun(argv, {
+  timeoutMs = PROBE_TIMEOUT_MS,
+  maxBuffer = PROBE_MAX_BUFFER,
+  env = null,
+} = {}) {
   const [file, ...args] = argv
+  const extra = env && typeof env === 'object' && Object.keys(env).length > 0
+    ? { env: { ...process.env, ...env } }
+    : {}
   try {
     const { stdout, stderr } = await execFileAsync(file, args, {
       timeout: timeoutMs,
       maxBuffer,
       encoding: 'utf8',
       windowsHide: true,
+      ...extra,
       // No `stdio`/`input`: execFile leaves stdin as an ignored pipe, so a CLI
       // that wants to wait for a pasted URL gets EOF instead of hanging on a TTY.
     })
